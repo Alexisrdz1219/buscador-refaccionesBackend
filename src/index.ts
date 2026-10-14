@@ -7,9 +7,7 @@ import multer from "multer";
 import XLSX from "xlsx";
 import { log } from "./logger";
 import sharp from "sharp";
-// import { createClient } from "@supabase/supabase-js";
 
-// const supabase = createClient( process.env.SUPABASE_URL!, process.env.SUPABASE_KEY! );
   const upload = multer({ storage: multer.memoryStorage() });
 
   import AWS from "aws-sdk";
@@ -19,9 +17,6 @@ import sharp from "sharp";
     secretAccessKey: process.env.AWS_SECRET_KEY,
     region: process.env.AWS_REGION
   });
-
-// console.log("DB:", process.env.DB_NAME);
-// console.log("AWS:", process.env.AWS_ACCESS_KEY);
 
   const app = express();
 
@@ -1659,6 +1654,19 @@ app.get("/aplicaciones-lista", async (req, res) => {
         "MAQUINA DE SERIGRAFIA",
         "MAQUINA DE TAMPOGRAFIA",
     ]);
+});
+
+
+app.put("/movimientos/:id/odoo", async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { en_odoo } = req.body;
+        await pool.query(`UPDATE movimientos SET en_odoo = $1 WHERE id = $2`, [en_odoo, id]);
+        res.json({ ok: true });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ error: "Error servidor" });
+    }
 });
 
 // Actualizar aplicaciones de una refacción
