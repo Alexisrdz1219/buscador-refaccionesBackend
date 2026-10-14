@@ -383,7 +383,8 @@ app.get("/movimientos", async (req, res) => {
             SELECT
                 m.id, m.cantidad, m.solicitado_por, m.entregado_por,
                 m.maquina, m.nota, m.fecha,
-                m.en_odoo,  -- ← agregado
+                m.en_odoo,
+                m.stock_despues,
                 r.refinterna, r.nombreprod
             FROM movimientos m
             INNER JOIN refacciones r ON r.id = m.refaccion_id
@@ -400,65 +401,46 @@ app.get("/movimientos", async (req, res) => {
 });
 
 app.post("/movimientos-masivos", async (req, res) => {
+    try {
+        const { solicitado_por, entregado_por, maquina, movimientos, nota } = req.body;
 
-    try{
+        for (const item of movimientos) {
 
-        const {
+            // ← Obtener stock actual antes de la salida
+            const stockActual = await pool.query(`
+                SELECT cantidad FROM refacciones WHERE id = $1
+            `, [item.id]);
 
-            solicitado_por,
-            entregado_por,
-            maquina,
-            movimientos,
-            nota
-
-        } = req.body;
-
-        for(const item of movimientos){
+            const cantidadActual = stockActual.rows[0]?.cantidad || 0;
+            const stockDespues   = cantidadActual - item.cantidad;
 
             await pool.query(`
-
                 INSERT INTO movimientos
-                (
-                    refaccion_id,
-                    cantidad,
-                    solicitado_por,
-                    entregado_por,
-                    maquina,
-                    nota
-                )
-                VALUES
-                ($1, $2, $3, $4, $5, $6)
+                (refaccion_id, cantidad, solicitado_por, entregado_por, maquina, nota, stock_despues)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+            `, [item.id, item.cantidad, solicitado_por, entregado_por, maquina, nota, stockDespues]);
 
-            `, [
+            // ← Actualizar stock en refacciones
+            await pool.query(`
+                UPDATE refacciones SET cantidad = $1 WHERE id = $2
+            `, [Math.max(0, stockDespues), item.id]);
 
-                item.id,
-                item.cantidad,
-                solicitado_por,
-                entregado_por,
-                maquina,
-                nota
-
-            ]);
-
+            // ← Alerta si stock queda en 0
+            if (stockDespues <= 0) {
+                await pool.query(`
+                    INSERT INTO alertas_stock (refaccion_id, mensaje)
+                    VALUES ($1, $2)
+                    ON CONFLICT DO NOTHING
+                `, [item.id, `⚠️ Stock en cero — revisar inventario`]);
+            }
         }
 
-        res.json({
+        res.json({ ok: true, mensaje: "Movimientos registrados" });
 
-            ok: true,
-            mensaje: "Movimientos registrados"
-
-        });
-
-    }catch(error){
-
-        console.log(error);
-
-        res.status(500).json({
-            error: "Error servidor"
-        });
-
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ error: "Error servidor" });
     }
-
 });
 
 app.delete("/movimientos/:id", async (req, res) => {
