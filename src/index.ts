@@ -270,78 +270,124 @@ app.get("/buscar-sugerencias", async (req, res) => {
     }
 });
 
+// app.post("/movimientos", async (req, res) => {
+//     try{
+//         const {
+//             refaccion_id,
+//             cantidad,
+//             solicitado_por,
+//             entregado_por,
+//             maquina,
+//             nota
+//         } = req.body;
+
+//         await pool.query(`
+//             INSERT INTO movimientos(
+//                 refaccion_id,
+//                 cantidad,
+//                 solicitado_por,
+//                 entregado_por,
+//                 maquina,
+//                 nota
+//             )
+//             VALUES
+//             ($1, $2, $3, $4, $5, $6)
+
+//         `, [
+
+//             refaccion_id,
+//             cantidad,
+//             solicitado_por,
+//             entregado_por,
+//             maquina,
+//             nota
+
+//         ]);
+
+//         res.json({
+//             ok: true,
+//             mensaje: "Movimiento registrado"
+//         });
+
+//     }catch(error){
+
+//         console.log(error);
+
+//         res.status(500).json({
+//             error: "Error al guardar movimiento"
+//         });
+
+//     }
+
+// });
+
+// app.get("/movimientos", async (req, res) => {
+//     try {
+//         const mes = req.query.mes; // ej: "2025-06"
+//         const anio = req.query.anio;
+
+//         const resultado = await pool.query(`
+//             SELECT
+//                 m.id, m.cantidad, m.solicitado_por, m.entregado_por,
+//                 m.maquina, m.nota, m.fecha,
+//                 r.refinterna, r.nombreprod
+//             FROM movimientos m
+//             INNER JOIN refacciones r ON r.id = m.refaccion_id
+//             ${mes ? "WHERE TO_CHAR(m.fecha, 'YYYY-MM') = $1" : ""}
+//             ${anio ? "WHERE EXTRACT(YEAR FROM m.fecha) = $1" : ""}
+//             ORDER BY m.fecha DESC
+//         `, mes ? [mes] : anio ? [anio] : []);
+
+//         res.json(resultado.rows);
+//     } catch (error) {
+//         console.log(error);
+//         res.status(500).json({ error: "Error servidor" });
+//     }
+// });
+
+// hh
+
 app.post("/movimientos", async (req, res) => {
-
-    try{
-
+    try {
         const {
-
             refaccion_id,
             cantidad,
             solicitado_por,
             entregado_por,
             maquina,
             nota
-
         } = req.body;
 
         await pool.query(`
-
-            INSERT INTO movimientos
-            (
-                refaccion_id,
-                cantidad,
-                solicitado_por,
-                entregado_por,
-                maquina,
-                nota
+            INSERT INTO movimientos(
+                refaccion_id, cantidad, solicitado_por,
+                entregado_por, maquina, nota
             )
-            VALUES
-            ($1, $2, $3, $4, $5, $6)
+            VALUES ($1, $2, $3, $4, $5, $6)
+        `, [refaccion_id, cantidad, solicitado_por, entregado_por, maquina, nota]);
 
-        `, [
+        res.json({ ok: true, mensaje: "Movimiento registrado" });
 
-            refaccion_id,
-            cantidad,
-            solicitado_por,
-            entregado_por,
-            maquina,
-            nota
-
-        ]);
-
-        res.json({
-            ok: true,
-            mensaje: "Movimiento registrado"
-        });
-
-    }catch(error){
-
+    } catch (error) {
         console.log(error);
-
-        res.status(500).json({
-            error: "Error al guardar movimiento"
-        });
-
+        res.status(500).json({ error: "Error al guardar movimiento" });
     }
-
 });
-
-// SACAR GRAFICA
 
 app.get("/movimientos", async (req, res) => {
     try {
-        const mes = req.query.mes; // ej: "2025-06"
+        const mes  = req.query.mes;
         const anio = req.query.anio;
 
         const resultado = await pool.query(`
             SELECT
                 m.id, m.cantidad, m.solicitado_por, m.entregado_por,
                 m.maquina, m.nota, m.fecha,
+                m.en_odoo,  -- ← agregado
                 r.refinterna, r.nombreprod
             FROM movimientos m
             INNER JOIN refacciones r ON r.id = m.refaccion_id
-            ${mes ? "WHERE TO_CHAR(m.fecha, 'YYYY-MM') = $1" : ""}
+            ${mes  ? "WHERE TO_CHAR(m.fecha, 'YYYY-MM') = $1" : ""}
             ${anio ? "WHERE EXTRACT(YEAR FROM m.fecha) = $1" : ""}
             ORDER BY m.fecha DESC
         `, mes ? [mes] : anio ? [anio] : []);
@@ -352,8 +398,6 @@ app.get("/movimientos", async (req, res) => {
         res.status(500).json({ error: "Error servidor" });
     }
 });
-
-// hh
 
 app.post("/movimientos-masivos", async (req, res) => {
 
