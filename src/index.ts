@@ -403,12 +403,12 @@ app.get("/movimientos", async (req, res) => {
 app.post("/movimientos-masivos", async (req, res) => {
     try {
         const { solicitado_por, entregado_por, maquina, movimientos, nota } = req.body;
+        const alertasStock: any[] = []; // ← fuera del for
 
         for (const item of movimientos) {
 
-            // ← Obtener stock actual antes de la salida
             const stockActual = await pool.query(`
-                SELECT cantidad FROM refacciones WHERE id = $1
+                SELECT cantidad, nombreprod, refinterna FROM refacciones WHERE id = $1
             `, [item.id]);
 
             const cantidadActual = stockActual.rows[0]?.cantidad || 0;
@@ -420,22 +420,25 @@ app.post("/movimientos-masivos", async (req, res) => {
                 VALUES ($1, $2, $3, $4, $5, $6, $7)
             `, [item.id, item.cantidad, solicitado_por, entregado_por, maquina, nota, stockDespues]);
 
-            // ← Actualizar stock en refacciones
             await pool.query(`
                 UPDATE refacciones SET cantidad = $1 WHERE id = $2
             `, [Math.max(0, stockDespues), item.id]);
 
-            // ← Alerta si stock queda en 0
             if (stockDespues <= 0) {
                 await pool.query(`
                     INSERT INTO alertas_stock (refaccion_id, mensaje)
                     VALUES ($1, $2)
-                    ON CONFLICT DO NOTHING
                 `, [item.id, `⚠️ Stock en cero — revisar inventario`]);
+
+                // ← usa datos del SELECT que ya hiciste
+                alertasStock.push({
+                    nombre:     stockActual.rows[0]?.nombreprod || "",
+                    refinterna: stockActual.rows[0]?.refinterna || item.codigo || ""
+                });
             }
         }
 
-        res.json({ ok: true, mensaje: "Movimientos registrados" });
+        res.json({ ok: true, mensaje: "Movimientos registrados", alertasStock });
 
     } catch (error) {
         console.error(error);
