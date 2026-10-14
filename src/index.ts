@@ -446,10 +446,37 @@ app.post("/movimientos-masivos", async (req, res) => {
     }
 });
 
+// app.delete("/movimientos/:id", async (req, res) => {
+//     try {
+//         const { id } = req.params;
+//         await pool.query(`DELETE FROM movimientos WHERE id = $1`, [id]);
+//         res.json({ ok: true });
+//     } catch (error) {
+//         console.log(error);
+//         res.status(500).json({ error: "Error al eliminar" });
+//     }
+// });
 app.delete("/movimientos/:id", async (req, res) => {
     try {
         const { id } = req.params;
+
+        // ← Obtener datos del movimiento antes de borrar
+        const movimiento = await pool.query(`
+            SELECT refaccion_id, cantidad FROM movimientos WHERE id = $1
+        `, [id]);
+
+        if (!movimiento.rows.length) return res.status(404).json({ error: "No encontrado" });
+
+        const { refaccion_id, cantidad } = movimiento.rows[0];
+
+        // ← Devolver stock
+        await pool.query(`
+            UPDATE refacciones SET cantidad = cantidad + $1 WHERE id = $2
+        `, [cantidad, refaccion_id]);
+
+        // ← Borrar movimiento
         await pool.query(`DELETE FROM movimientos WHERE id = $1`, [id]);
+
         res.json({ ok: true });
     } catch (error) {
         console.log(error);
