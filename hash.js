@@ -37,3 +37,13 @@
 // db4e121a-41a89b1e
 // f47afebc-1b2b9ac9
 // f1bbec8a-c6a60c31
+
+// INSERT INTO usuarios (nombre, email, password, rol, activo)
+//  VALUES 
+//  (
+//    'Refacciones',
+//    'refaccionesaux@iemco.com',
+//    crypt('refaccionesaux', gen_salt('bf', 10)),
+//     'admin',
+//    true
+//  );
