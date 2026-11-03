@@ -321,6 +321,31 @@ app.get("/buscar-sugerencias", async (req, res) => {
 
 // });
 
+// app.get("/movimientos", async (req, res) => {
+//     try {
+//         const mes = req.query.mes; // ej: "2025-06"
+//         const anio = req.query.anio;
+
+//         const resultado = await pool.query(`
+//             SELECT
+//                 m.id, m.cantidad, m.solicitado_por, m.entregado_por,
+//                 m.maquina, m.nota, m.fecha,
+//                 r.refinterna, r.nombreprod
+//             FROM movimientos m
+//             INNER JOIN refacciones r ON r.id = m.refaccion_id
+//             ${mes ? "WHERE TO_CHAR(m.fecha, 'YYYY-MM') = $1" : ""}
+//             ${anio ? "WHERE EXTRACT(YEAR FROM m.fecha) = $1" : ""}
+//             ORDER BY m.fecha DESC
+//         `, mes ? [mes] : anio ? [anio] : []);
+
+//         res.json(resultado.rows);
+//     } catch (error) {
+//         console.log(error);
+//         res.status(500).json({ error: "Error servidor" });
+//     }
+// });
+
+// hh
 
 app.post("/movimientos", async (req, res) => {
     try {
@@ -748,18 +773,25 @@ app.post("/refacciones", upload.single("imagen"), async (req, res) => {
             completada, destacada, medidas, especificaciones,
             en_envio, alerta_activa, stock_minimo, tipo,
             color, marca, proveedor, es_oring,
-            material, medida_interior, medida_exterior, grosor, molde,
-            criticidad                                   // 🔥 1. leerla del body
+            material, medida_interior, medida_exterior, grosor, molde
         } = req.body;
-
-        // 🔥 Validar: solo A, B o C; si viene vacía o inválida, queda en C
-        const criticidadFinal = ["A", "B", "C"].includes(String(criticidad).toUpperCase())
-            ? String(criticidad).toUpperCase()
-            : "C";
 
         let imagen = null;
         if (req.file) {
-            // ... (igual que lo tienes)
+            const ext = req.file.originalname.split(".").pop();
+            const fileName = `refaccion_${Date.now()}.${ext}`;
+            const compressedBuffer = await sharp(req.file.buffer)
+                .rotate()
+                .resize(800)
+                .jpeg({ quality: 70 })
+                .toBuffer();
+            const result = await s3.upload({
+                Bucket: process.env.AWS_BUCKET_NAME!,
+                Key: fileName,
+                Body: compressedBuffer,
+                ContentType: "image/jpeg"
+            }).promise();
+            imagen = result.Location;
         }
 
         const resultado = await pool.query(`
@@ -771,12 +803,11 @@ app.post("/refacciones", upload.single("imagen"), async (req, res) => {
                 en_envio, alerta_activa, stock_minimo, tipo,
                 color, marca, proveedor, es_oring,
                 material, medida_interior, medida_exterior, grosor, molde,
-                criticidad,                              -- 🔥 2. la columna
                 origen
             ) VALUES (
                 $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
                 $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,
-                $27,$28,$29,$30,$31,$32,'manual'
+                $27,$28,$29,$30,$31,'manual'
             ) RETURNING id, refinterna
         `, [
             nombreprod, categoriaprin, maquinamod, maquinaesp,
@@ -787,8 +818,7 @@ app.post("/refacciones", upload.single("imagen"), async (req, res) => {
             en_envio === "true", alerta_activa === "true",
             Number(stock_minimo) || 0, tipo || "refaccion",
             color, marca, proveedor, es_oring === "true",
-            material, medida_interior, medida_exterior, grosor, molde,
-            criticidadFinal                              // 🔥 3. el valor ($32)
+            material, medida_interior, medida_exterior, grosor, molde
         ]);
 
         res.json({ ok: true, id: resultado.rows[0].id, refinterna: resultado.rows[0].refinterna });
@@ -2661,12 +2691,6 @@ app.get("/stock-bajo/resumen", async (req, res) => {
     if (modelo) { condiciones.push(`LOWER(r.modelo) LIKE LOWER($${contador++})`); valores.push(`%${modelo}%`); }
     if (tipo) { condiciones.push(`r.tipoprod = $${contador++}`); valores.push(tipo); }
     if (unidad) { condiciones.push(`r.unidad = $${contador++}`); valores.push(unidad); }
-    // 🚦 CRITICIDAD
-    const criticidad = String(req.query.criticidad || "").toUpperCase();
-    if (["A", "B", "C"].includes(criticidad)) {
-        condiciones.push(`r.criticidad = $${contador++}`);
-        valores.push(criticidad);
-    }
     if (palabras) { condiciones.push(`LOWER(r.palclave) LIKE LOWER($${contador++})`); valores.push(`%${palabras}%`); }
   if (req.query.medidas) {
     const vals = (req.query.medidas as string).split(",");
@@ -2718,8 +2742,7 @@ if (req.query.aplicacion) {
         LEFT JOIN tags t ON t.id = rt.tag_id
         ${where}
         GROUP BY r.id
-        ORDER BY r.criticidad ASC, r.id DESC
-        // ORDER BY r.id DESC
+        ORDER BY r.id DESC
         LIMIT $${contador} OFFSET $${contador + 1}
     `, [...valores, LIMITE, offset]);
 
