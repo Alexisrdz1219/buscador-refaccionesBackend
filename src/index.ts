@@ -6,6 +6,7 @@ import { Pool } from "pg";
 import multer from "multer";
 import XLSX from "xlsx";
 import { log } from "./logger";
+import { registrarCatalogos } from "./catalogos";
 import sharp from "sharp";
 
   const upload = multer({ storage: multer.memoryStorage() });
@@ -3888,3 +3889,6 @@ app.get("/completitud-resumen", async (req, res) => {
         res.status(500).json({ ok: false });
       }
     });
+
+// Catálogos de máquinas y componentes (src/catalogos.ts)
+registrarCatalogos(app, pool, verificarSesion);
