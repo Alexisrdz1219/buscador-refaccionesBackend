@@ -14,6 +14,15 @@ const soloAdmin: RequestHandler = (req, res, next) => {
   next();
 };
 
+// Asignar tipos lo pueden hacer admin y el rol "refacciones" (los mismos que editan refacciones)
+const editorOAdmin: RequestHandler = (req, res, next) => {
+  if (!["admin", "refacciones"].includes(String(req.usuario?.rol))) {
+    res.status(403).json({ error: "No tienes permiso para editar refacciones" });
+    return;
+  }
+  next();
+};
+
 const texto = (v: unknown, max = 120): string | null => {
   if (v === null || v === undefined) return null;
   const s = String(v).trim().replace(/\s+/g, " ");
@@ -170,5 +179,38 @@ export function registrarCatalogos(app: Express, pool: Pool, verificarSesion: Mi
       return { refacciones: usos.rowCount, orings: orings.rowCount };
     });
     res.json({ ok: true, ...r });
+  }));
+
+  // ===================== TIPOS DE REFACCIÓN (refacciones.tipoprod) =====================
+
+  // Tipos en uso con su conteo
+  app.get("/catalogos/tipos", auth, manejar(async (_req, res) => {
+    const { rows } = await pool.query(`
+      SELECT tipoprod AS nombre, COUNT(*)::int AS refacciones
+      FROM refacciones WHERE tipoprod IS NOT NULL AND tipoprod <> ''
+      GROUP BY tipoprod ORDER BY lower(tipoprod)`);
+    res.json(rows);
+  }));
+
+  // Asignar un tipo a varias refacciones de una vez
+  app.put("/catalogos/tipos/asignar", auth, editorOAdmin, manejar(async (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0) : [];
+    if (!ids.length) { res.status(400).json({ error: "No hay refacciones seleccionadas" }); return; }
+    if (ids.length > 10000) { res.status(400).json({ error: "Demasiadas refacciones a la vez" }); return; }
+    const tipo = texto(req.body?.tipoprod, 80); // null = quitar el tipo
+    const r = await pool.query(
+      "UPDATE refacciones SET tipoprod = $1, updated_at = now() WHERE id = ANY($2::int[])",
+      [tipo, ids],
+    );
+    res.json({ ok: true, actualizadas: r.rowCount });
+  }));
+
+  // Renombrar o unificar un tipo en todas las refacciones
+  app.put("/catalogos/tipos/renombrar", auth, soloAdmin, manejar(async (req, res) => {
+    const de = texto(req.body?.de, 80);
+    const a = texto(req.body?.a, 80);
+    if (!de || !a) { res.status(400).json({ error: "Faltan los nombres" }); return; }
+    const r = await pool.query("UPDATE refacciones SET tipoprod = $2, updated_at = now() WHERE tipoprod = $1", [de, a]);
+    res.json({ ok: true, cambiadas: r.rowCount });
   }));
 }
