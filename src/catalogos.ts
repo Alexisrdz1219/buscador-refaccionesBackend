@@ -57,6 +57,12 @@ const manejar = (fn: (req: Request, res: Response) => Promise<unknown>) => async
 export function registrarCatalogos(app: Express, pool: Pool, verificarSesion: Middleware) {
   const auth = verificarSesion as RequestHandler;
 
+  // Columna para refacciones que siempre se tienen aunque Odoo diga 0 (herramientas, equipos en vitrina…).
+  // Se crea sola al arrancar; no cambia ningún dato existente (todas quedan en false).
+  pool.query("ALTER TABLE refacciones ADD COLUMN IF NOT EXISTS siempre_disponible boolean NOT NULL DEFAULT false")
+    .then(() => console.log("[catalogos] columna siempre_disponible lista"))
+    .catch((e) => console.error("[catalogos] no se pudo crear siempre_disponible:", e.message));
+
   // ===================== MÁQUINAS =====================
 
   // Lista con cuántas refacciones tiene cada máquina
@@ -212,5 +218,19 @@ export function registrarCatalogos(app: Express, pool: Pool, verificarSesion: Mi
     if (!de || !a) { res.status(400).json({ error: "Faltan los nombres" }); return; }
     const r = await pool.query("UPDATE refacciones SET tipoprod = $2, updated_at = now() WHERE tipoprod = $1", [de, a]);
     res.json({ ok: true, cambiadas: r.rowCount });
+  }));
+
+  // ===================== SIEMPRE DISPONIBLE =====================
+  // Marca o desmarca varias refacciones a la vez
+  app.put("/catalogos/disponible", auth, editorOAdmin, manejar(async (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0) : [];
+    if (!ids.length) { res.status(400).json({ error: "No hay refacciones seleccionadas" }); return; }
+    if (ids.length > 10000) { res.status(400).json({ error: "Demasiadas refacciones a la vez" }); return; }
+    const valor = req.body?.valor === true || req.body?.valor === "true";
+    const r = await pool.query(
+      "UPDATE refacciones SET siempre_disponible = $1, updated_at = now() WHERE id = ANY($2::int[])",
+      [valor, ids],
+    );
+    res.json({ ok: true, actualizadas: r.rowCount });
   }));
 }
