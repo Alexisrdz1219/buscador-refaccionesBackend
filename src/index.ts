@@ -1756,6 +1756,7 @@ app.post(
       let insertados = 0;
       let actualizados = 0;
       const nuevos: any[] = [];
+      let omitidas = 0;
 
       for (const row of rows) {
 
@@ -1838,6 +1839,10 @@ app.post(
         // =========================
         else {
 
+          // Si se borró a mano desde la app, no se vuelve a crear
+          const borrada = await pool.query("SELECT 1 FROM refacciones_borradas WHERE upper(refinterna) = upper($1)", [String(data.refInterna)]).catch(() => ({ rows: [] as any[] }));
+          if (borrada.rows.length) { omitidas++; continue; }
+
           const insert = await pool.query(
             `
             INSERT INTO refacciones
@@ -1868,6 +1873,7 @@ app.post(
         ok: true,
         insertados,
         actualizados,
+        omitidas,
         nuevos
       });
 

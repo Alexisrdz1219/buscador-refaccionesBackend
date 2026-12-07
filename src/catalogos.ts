@@ -63,6 +63,15 @@ export function registrarCatalogos(app: Express, pool: Pool, verificarSesion: Mi
     .then(() => console.log("[catalogos] columna siempre_disponible lista"))
     .catch((e) => console.error("[catalogos] no se pudo crear siempre_disponible:", e.message));
 
+  // Referencias borradas a mano: la importación de Odoo no las vuelve a crear
+  pool.query(`CREATE TABLE IF NOT EXISTS refacciones_borradas (
+      refinterna text PRIMARY KEY,
+      nombre text,
+      borrada_por integer,
+      fecha timestamptz NOT NULL DEFAULT now()
+    )`)
+    .catch((e) => console.error("[catalogos] no se pudo crear refacciones_borradas:", e.message));
+
   // ===================== MÁQUINAS =====================
 
   // Lista con cuántas refacciones tiene cada máquina
@@ -231,6 +240,102 @@ export function registrarCatalogos(app: Express, pool: Pool, verificarSesion: Mi
       "UPDATE refacciones SET siempre_disponible = $1, updated_at = now() WHERE id = ANY($2::int[])",
       [valor, ids],
     );
+    res.json({ ok: true, actualizadas: r.rowCount });
+  }));
+
+  // ===================== ALTAS Y BAJAS =====================
+
+  const idsDe = (v: unknown): number[] => (Array.isArray(v) ? v.map(Number).filter((n) => Number.isInteger(n) && n > 0) : []);
+
+  // Crear una refacción. La foto, máquinas y componentes se agregan después con las rutas de edición.
+  app.post("/catalogos/refacciones", auth, editorOAdmin, manejar(async (req, res) => {
+    const b = req.body || {};
+    const refinterna = texto(b.refinterna, 60);
+    const nombreprod = texto(b.nombreprod, 300);
+    if (!refinterna) { res.status(400).json({ error: "Falta la referencia interna" }); return; }
+    if (!nombreprod) { res.status(400).json({ error: "Falta el nombre" }); return; }
+    const existe = await pool.query("SELECT id, nombreprod FROM refacciones WHERE upper(refinterna) = upper($1)", [refinterna]);
+    if (existe.rows.length) {
+      res.status(409).json({ error: `La referencia ${refinterna} ya existe (${existe.rows[0].nombreprod})`, id: existe.rows[0].id });
+      return;
+    }
+    const cantidad = Number(b.cantidad);
+    const r = await enTransaccion(pool, async (c) => {
+      const ins = await c.query(
+        `INSERT INTO refacciones (refinterna, nombreprod, cantidad, unidad, ubicacion, tipoprod, marca, modelo, proveedor,
+           medidas, observacion, nombre_comun, palclave, siempre_disponible, tipo, origen, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'refaccion','manual', now())
+         RETURNING *`,
+        [refinterna, nombreprod, Number.isFinite(cantidad) && cantidad >= 0 ? cantidad : 0,
+          texto(b.unidad, 40), texto(b.ubicacion, 120), texto(b.tipoprod, 80), texto(b.marca, 120), texto(b.modelo, 120),
+          texto(b.proveedor, 160), texto(b.medidas, 200), texto(b.observacion, 2000), texto(b.nombre_comun, 200),
+          texto(b.palclave, 1000), b.siempre_disponible === true || b.siempre_disponible === "true"],
+      );
+      // Si se había borrado antes, deja de estar bloqueada para Odoo
+      await c.query("DELETE FROM refacciones_borradas WHERE upper(refinterna) = upper($1)", [refinterna]);
+      return ins.rows[0];
+    });
+    res.status(201).json({ ...r, tags: [] });
+  }));
+
+  // Borrar refacciones (solo admin). El historial de movimientos se conserva con una nota.
+  app.post("/catalogos/refacciones/borrar", auth, soloAdmin, manejar(async (req, res) => {
+    const ids = idsDe(req.body?.ids);
+    if (!ids.length) { res.status(400).json({ error: "No hay refacciones seleccionadas" }); return; }
+    if (ids.length > 2000) { res.status(400).json({ error: "Máximo 2000 refacciones por vez" }); return; }
+    const borradas = await enTransaccion(pool, async (c) => {
+      const filas = (await c.query("SELECT id, refinterna, nombreprod FROM refacciones WHERE id = ANY($1::int[])", [ids])).rows;
+      if (!filas.length) return [];
+      const lista = filas.map((f) => f.id);
+      await c.query(
+        `UPDATE movimientos m SET nota = concat_ws(' ', nullif(m.nota, ''), '[Refacción borrada: ' || r.refinterna || ' · ' || coalesce(r.nombreprod, '') || ']'),
+           refaccion_id = NULL
+         FROM refacciones r WHERE m.refaccion_id = r.id AND r.id = ANY($1::int[])`, [lista]);
+      await c.query("DELETE FROM alertas_stock WHERE refaccion_id = ANY($1::int[])", [lista]);
+      await c.query("DELETE FROM refacciones WHERE id = ANY($1::int[])", [lista]);
+      const conRef = filas.filter((f) => f.refinterna);
+      await c.query(
+        `INSERT INTO refacciones_borradas (refinterna, nombre, borrada_por)
+         SELECT t.refinterna, t.nombre, $3 FROM unnest($1::text[], $2::text[]) AS t(refinterna, nombre)
+         ON CONFLICT (refinterna) DO UPDATE SET nombre = EXCLUDED.nombre, borrada_por = EXCLUDED.borrada_por, fecha = now()`,
+        [conRef.map((f) => f.refinterna), conRef.map((f) => f.nombreprod), req.usuario?.id ?? null],
+      );
+      return filas;
+    });
+    res.json({ ok: true, borradas: borradas.length, ids: borradas.map((f) => f.id) });
+  }));
+
+  // Lista de referencias borradas (no se vuelven a importar de Odoo)
+  app.get("/catalogos/borradas", auth, editorOAdmin, manejar(async (_req, res) => {
+    const r = await pool.query("SELECT refinterna, nombre, fecha FROM refacciones_borradas ORDER BY fecha DESC LIMIT 500");
+    res.json(r.rows);
+  }));
+
+  // Permitir que Odoo vuelva a importar una referencia borrada
+  app.post("/catalogos/borradas/permitir", auth, soloAdmin, manejar(async (req, res) => {
+    const refs = Array.isArray(req.body?.refs) ? req.body.refs.map((x: unknown) => String(x)) : [];
+    if (!refs.length) { res.status(400).json({ error: "No hay referencias" }); return; }
+    const r = await pool.query("DELETE FROM refacciones_borradas WHERE refinterna = ANY($1::text[])", [refs]);
+    res.json({ ok: true, permitidas: r.rowCount });
+  }));
+
+  // ===================== INFORMACIÓN COMPLETA =====================
+
+  // Qué refacciones tienen al menos una máquina o un componente (para saber cuáles están completas)
+  app.get("/catalogos/donde-va", auth, manejar(async (_req, res) => {
+    const [m, c] = await Promise.all([
+      pool.query("SELECT DISTINCT refaccion_id AS id FROM refaccion_maquina WHERE refaccion_id IS NOT NULL"),
+      pool.query("SELECT DISTINCT refaccion_id AS id FROM usos_refaccion WHERE refaccion_id IS NOT NULL"),
+    ]);
+    res.json({ maquinas: m.rows.map((x) => x.id), componentes: c.rows.map((x) => x.id) });
+  }));
+
+  // Marcar / desmarcar como "información completa" (la misma marca del sistema anterior)
+  app.put("/catalogos/completada", auth, editorOAdmin, manejar(async (req, res) => {
+    const ids = idsDe(req.body?.ids);
+    if (!ids.length) { res.status(400).json({ error: "No hay refacciones seleccionadas" }); return; }
+    const valor = req.body?.valor === true || req.body?.valor === "true";
+    const r = await pool.query("UPDATE refacciones SET completada = $1, updated_at = now() WHERE id = ANY($2::int[])", [valor, ids]);
     res.json({ ok: true, actualizadas: r.rowCount });
   }));
 }
