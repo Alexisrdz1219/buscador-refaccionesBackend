@@ -7,6 +7,7 @@ import multer from "multer";
 import XLSX from "xlsx";
 import { log } from "./logger";
 import { registrarCatalogos } from "./catalogos";
+import { registrarUsuarios, crearSoloDueno } from "./usuarios";
 import sharp from "sharp";
 
   const upload = multer({ storage: multer.memoryStorage() });
@@ -23,6 +24,17 @@ import sharp from "sharp";
 
     app.use(cors());
     app.use(express.json());
+
+    // 🔒 Toda ruta que guarda, edita o borra pide sesión (menos el login).
+    // Los registros del servidor también, porque traen correos e IPs.
+    const RUTAS_PUBLICAS = new Set(["/login"]);
+    app.use((req, res, next) => {
+      const cambiaDatos = !["GET", "HEAD", "OPTIONS"].includes(req.method);
+      const privada = req.path === "/logs" || req.path === "/logs-db" || req.path.startsWith("/sesiones");
+      if ((cambiaDatos && !RUTAS_PUBLICAS.has(req.path)) || privada) return verificarSesion(req, res, next);
+      next();
+    });
+
     app.get("/ping", (req, res) => { res.status(200).json({ status: "ok" }); });
     app.get("/logs", (req, res) => { res.json(log); });
     // Conexion con la base de datos
@@ -3485,7 +3497,7 @@ import { Request, Response, NextFunction } from "express";
       res.json({ mensaje: "Sesión cerrada correctamente" });
     });
     // USUARIOS
-    app.post("/usuarios", verificarSesion, permitirRoles("admin"), async (req, res) => {
+    app.post("/usuarios", verificarSesion, permitirRoles("admin"), crearSoloDueno(pool), async (req, res) => {
       const { nombre, email, password, rol } = req.body;
 
       const hash = await bcrypt.hash(password, 10);
@@ -3502,7 +3514,7 @@ import { Request, Response, NextFunction } from "express";
     app.get("/me", verificarSesion, async (req, res) => {
       try {
         const result = await pool.query(
-          "SELECT id, nombre, rol FROM usuarios WHERE id = $1",
+          "SELECT * FROM usuarios WHERE id = $1",
           [req.usuario?.id]
         );
 
@@ -3515,7 +3527,8 @@ import { Request, Response, NextFunction } from "express";
         res.json({
           id: usuario.id,
           nombre: usuario.nombre,
-          rol: usuario.rol
+          rol: usuario.rol,
+          superadmin: !!usuario.superadmin
         });
       } catch (e) {
   const error = e as Error;
@@ -3539,7 +3552,7 @@ import { Request, Response, NextFunction } from "express";
 }
     });
     // SESIONES
-    app.get("/sesiones", verificarSesion, permitirRoles("admin"), async (req, res) => {
+    app.get("/sesiones", verificarSesion, permitirRoles("admin"), crearSoloDueno(pool), async (req, res) => {
       const result = await pool.query(`
         SELECT s.id, u.nombre, u.email, s.ip, s.user_agent, s.creada_en, s.expira_en
         FROM sesiones_activas s
@@ -3550,7 +3563,7 @@ import { Request, Response, NextFunction } from "express";
       res.json(result.rows);
     });
     // BORRAR SESION POR ID (ADMIN)
-    app.delete("/sesiones/:id", verificarSesion, permitirRoles("admin"), async (req, res) => {
+    app.delete("/sesiones/:id", verificarSesion, permitirRoles("admin"), crearSoloDueno(pool), async (req, res) => {
       await pool.query(
         "DELETE FROM sesiones_activas WHERE id = $1",
         [req.params.id]
@@ -3898,3 +3911,4 @@ app.get("/completitud-resumen", async (req, res) => {
 
 // Catálogos de máquinas y componentes (src/catalogos.ts)
 registrarCatalogos(app, pool, verificarSesion);
+registrarUsuarios(app, pool, verificarSesion);
