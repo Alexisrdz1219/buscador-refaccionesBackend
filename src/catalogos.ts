@@ -63,6 +63,22 @@ export function registrarCatalogos(app: Express, pool: Pool, verificarSesion: Mi
     .then(() => console.log("[catalogos] columna siempre_disponible lista"))
     .catch((e) => console.error("[catalogos] no se pudo crear siempre_disponible:", e.message));
 
+  // Número de parte del fabricante y códigos de barras de la pieza (uno por línea)
+  pool.query("ALTER TABLE refacciones ADD COLUMN IF NOT EXISTS num_parte text, ADD COLUMN IF NOT EXISTS codigos text")
+    .catch((e) => console.error("[catalogos] no se pudo crear num_parte/codigos:", e.message));
+
+  // Lo que la gente busca y no encuentra (para agregar palabras clave o códigos)
+  pool.query(`CREATE TABLE IF NOT EXISTS busquedas_fallidas (
+      clave text PRIMARY KEY,
+      texto text NOT NULL,
+      origen text NOT NULL DEFAULT 'busqueda',
+      veces integer NOT NULL DEFAULT 1,
+      primera timestamptz NOT NULL DEFAULT now(),
+      ultima timestamptz NOT NULL DEFAULT now(),
+      resuelta boolean NOT NULL DEFAULT false
+    )`)
+    .catch((e) => console.error("[catalogos] no se pudo crear busquedas_fallidas:", e.message));
+
   // Referencias borradas a mano: la importación de Odoo no las vuelve a crear
   pool.query(`CREATE TABLE IF NOT EXISTS refacciones_borradas (
       refinterna text PRIMARY KEY,
@@ -336,6 +352,67 @@ export function registrarCatalogos(app: Express, pool: Pool, verificarSesion: Mi
     if (!ids.length) { res.status(400).json({ error: "No hay refacciones seleccionadas" }); return; }
     const valor = req.body?.valor === true || req.body?.valor === "true";
     const r = await pool.query("UPDATE refacciones SET completada = $1, updated_at = now() WHERE id = ANY($2::int[])", [valor, ids]);
+    res.json({ ok: true, actualizadas: r.rowCount });
+  }));
+
+  // ===================== CÓDIGOS DE LA PIEZA =====================
+
+  const listaCodigos = (v: unknown): string[] => String(v || "").split(/[\n,;]+/).map((x) => x.trim()).filter(Boolean);
+  const claveCodigo = (v: string) => v.toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+  // Asignar un código escaneado a una refacción ("enseñarle" un código nuevo a la app)
+  app.post("/catalogos/codigos/asignar", auth, editorOAdmin, manejar(async (req, res) => {
+    const id = Number(req.body?.id);
+    const codigo = texto(req.body?.codigo, 120);
+    if (!Number.isInteger(id) || id <= 0 || !codigo) { res.status(400).json({ error: "Faltan la refacción o el código" }); return; }
+    const k = claveCodigo(codigo);
+    if (k.length < 3) { res.status(400).json({ error: "El código es muy corto" }); return; }
+    const filas = (await pool.query(
+      "SELECT id, refinterna, nombreprod, codigos FROM refacciones WHERE codigos IS NOT NULL AND codigos <> '' OR id = $1", [id])).rows;
+    const otra = filas.find((f) => f.id !== id && listaCodigos(f.codigos).some((c) => claveCodigo(c) === k));
+    if (otra) { res.status(409).json({ error: `Ese código ya es de ${otra.refinterna} (${otra.nombreprod})`, id: otra.id }); return; }
+    const actual = filas.find((f) => f.id === id);
+    if (!actual) { res.status(404).json({ error: "La refacción no existe" }); return; }
+    const lista = listaCodigos(actual.codigos);
+    if (!lista.some((c) => claveCodigo(c) === k)) lista.push(codigo);
+    const r = await pool.query("UPDATE refacciones SET codigos = $1, updated_at = now() WHERE id = $2 RETURNING codigos", [lista.join("\n"), id]);
+    await pool.query("UPDATE busquedas_fallidas SET resuelta = true WHERE clave = $1", [claveFallida(codigo)]).catch(() => {});
+    res.json({ ok: true, codigos: r.rows[0].codigos });
+  }));
+
+  // ===================== BÚSQUEDAS SIN RESULTADO =====================
+
+  function claveFallida(t: string) {
+    return t.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 120);
+  }
+
+  // Cualquier usuario con sesión: la app avisa cuando una búsqueda o un escaneo no encontró nada
+  app.post("/busquedas/fallidas", auth, manejar(async (req, res) => {
+    const t = texto(req.body?.texto, 120);
+    const origen = req.body?.origen === "escaneo" ? "escaneo" : req.body?.origen === "foto" ? "foto" : "busqueda";
+    if (!t || t.length < 2) { res.status(400).json({ error: "Texto vacío" }); return; }
+    const clave = claveFallida(t);
+    await pool.query(
+      `INSERT INTO busquedas_fallidas (clave, texto, origen) VALUES ($1, $2, $3)
+       ON CONFLICT (clave) DO UPDATE SET veces = busquedas_fallidas.veces + 1, ultima = now(), resuelta = false,
+         origen = CASE WHEN busquedas_fallidas.origen = 'busqueda' THEN EXCLUDED.origen ELSE busquedas_fallidas.origen END`,
+      [clave, t, origen]);
+    res.json({ ok: true });
+  }));
+
+  app.get("/busquedas/fallidas", auth, editorOAdmin, manejar(async (req, res) => {
+    const todas = req.query.todas === "1";
+    const r = await pool.query(
+      `SELECT clave, texto, origen, veces, primera, ultima, resuelta FROM busquedas_fallidas
+       ${todas ? "" : "WHERE NOT resuelta"} ORDER BY resuelta, veces DESC, ultima DESC LIMIT 500`);
+    res.json(r.rows);
+  }));
+
+  app.put("/busquedas/fallidas/resolver", auth, editorOAdmin, manejar(async (req, res) => {
+    const claves = Array.isArray(req.body?.claves) ? req.body.claves.map((x: unknown) => String(x)) : [];
+    if (!claves.length) { res.status(400).json({ error: "No hay búsquedas seleccionadas" }); return; }
+    const valor = req.body?.valor !== false;
+    const r = await pool.query("UPDATE busquedas_fallidas SET resuelta = $1 WHERE clave = ANY($2::text[])", [valor, claves]);
     res.json({ ok: true, actualizadas: r.rowCount });
   }));
 }
