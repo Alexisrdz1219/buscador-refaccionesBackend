@@ -36,6 +36,7 @@ export function crearSoloDueno(pool: Pool): RequestHandler {
 /** Crea la columna superadmin y deja listo al dueño al arrancar */
 async function prepararDueno(pool: Pool) {
   await pool.query("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS superadmin boolean NOT NULL DEFAULT false");
+  await pool.query("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS preferencias jsonb NOT NULL DEFAULT '{}'::jsonb");
   const pass = process.env.DUENO_PASSWORD;
   const ya = await pool.query("SELECT id FROM usuarios WHERE lower(email) = $1", [DUENO_EMAIL]);
   if (ya.rows.length) {
@@ -54,7 +55,35 @@ async function prepararDueno(pool: Pool) {
   await pool.query("UPDATE usuarios SET superadmin = false WHERE superadmin AND lower(email) <> $1", [DUENO_EMAIL]);
 }
 
+// Personalización de cada usuario: solo estas opciones y valores se guardan
+const PREFERENCIAS: Record<string, (v: unknown) => boolean> = {
+  tema: (v) => ["auto", "claro", "oscuro"].includes(String(v)),
+  acento: (v) => /^[a-z-]{2,20}$/.test(String(v)) || /^#[0-9a-f]{6}$/i.test(String(v)),
+  fondo: (v) => /^[a-z-]{2,20}$/.test(String(v)),
+  letra: (v) => /^[a-z-]{2,20}$/.test(String(v)),
+  tamano: (v) => ["chico", "normal", "grande", "muy-grande"].includes(String(v)),
+  animaciones: (v) => typeof v === "boolean",
+  vista: (v) => ["tarjetas", "tabla"].includes(String(v)),
+};
+function limpiarPreferencias(body: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!body || typeof body !== "object") return out;
+  for (const [k, v] of Object.entries(body as Record<string, unknown>)) if (PREFERENCIAS[k]?.(v)) out[k] = v;
+  return out;
+}
+
 export function registrarUsuarios(app: Express, pool: Pool, verificarSesion: RequestHandler) {
+  // Preferencias del usuario que tiene la sesión (cualquier rol)
+  app.get("/me/preferencias", verificarSesion, manejar(async (req, res) => {
+    const r = await pool.query("SELECT preferencias FROM usuarios WHERE id = $1", [req.usuario?.id]);
+    res.json(r.rows[0]?.preferencias || {});
+  }));
+  app.put("/me/preferencias", verificarSesion, manejar(async (req, res) => {
+    const prefs = limpiarPreferencias(req.body);
+    const r = await pool.query("UPDATE usuarios SET preferencias = $1::jsonb WHERE id = $2 RETURNING preferencias", [JSON.stringify(prefs), req.usuario?.id]);
+    res.json(r.rows[0]?.preferencias || {});
+  }));
+
   prepararDueno(pool).catch((e) => console.error("[usuarios] no se pudo preparar al dueño:", e.message));
   const soloDueno = crearSoloDueno(pool);
   const auth = [verificarSesion, soloDueno];

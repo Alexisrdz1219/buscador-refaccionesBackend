@@ -1125,6 +1125,19 @@ app.get("/refacciones/destacadas", async (req, res) => {
     }
 });
 
+    // Columnas de refacciones que se pueden editar (se leen de la base de datos y se guardan 5 minutos)
+    const COLUMNAS_PROTEGIDAS = new Set(["id", "created_at", "origen"]);
+    let cacheColumnas: { set: Set<string>; ts: number } | null = null;
+    async function columnasEditables(): Promise<Set<string>> {
+      if (cacheColumnas && Date.now() - cacheColumnas.ts < 5 * 60 * 1000) return cacheColumnas.set;
+      const r = await pool.query(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'refacciones'"
+      );
+      const set = new Set<string>(r.rows.map((x: { column_name: string }) => x.column_name).filter((c: string) => !COLUMNAS_PROTEGIDAS.has(c)));
+      cacheColumnas = { set, ts: Date.now() };
+      return set;
+    }
+
     app.put("/refacciones/:id", upload.single("imagen"), async (req, res) => {
 
       log("INFO", "DEBUG archivo", { existeFile: !!req.file, size: req.file?.size, mimetype: req.file?.mimetype, tieneBuffer: !!req.file?.buffer }, "/debug");
@@ -1212,12 +1225,16 @@ app.get("/refacciones/destacadas", async (req, res) => {
           campos.imagen = imagenUrl.trim();
         }
 
-        //  actualizar refacción
-        const keys = Object.keys(campos);
-        const values = Object.values(campos);
+        //  actualizar refacción: solo columnas que existen en la tabla (lista de campos permitidos).
+        //  Cualquier otro nombre se ignora, así nadie puede meter instrucciones a la base de datos.
+        const permitidas = await columnasEditables();
+        const ignoradas = Object.keys(campos).filter((k) => !permitidas.has(k));
+        if (ignoradas.length) log("WARN", "Campos no permitidos ignorados al editar refacción", { id, ignoradas }, "/refacciones/:id");
+        const keys = Object.keys(campos).filter((k) => permitidas.has(k));
+        const values = keys.map((k) => (campos as Record<string, unknown>)[k]);
 
         if (keys.length > 0) {
-          const set = keys.map((k, i) => `${k}=$${i + 1}`).join(",");
+          const set = keys.map((k, i) => `"${k}"=$${i + 1}`).join(",");
 
           await pool.query(
             `UPDATE refacciones SET ${set} WHERE id=$${keys.length + 1}`,
@@ -3528,7 +3545,8 @@ import { Request, Response, NextFunction } from "express";
           id: usuario.id,
           nombre: usuario.nombre,
           rol: usuario.rol,
-          superadmin: !!usuario.superadmin
+          superadmin: !!usuario.superadmin,
+          preferencias: usuario.preferencias || {}
         });
       } catch (e) {
   const error = e as Error;
