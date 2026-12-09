@@ -8,6 +8,7 @@ import XLSX from "xlsx";
 import { log } from "./logger";
 import { registrarCatalogos } from "./catalogos";
 import { registrarUsuarios, crearSoloDueno } from "./usuarios";
+import { registrarSalidas } from "./salidas";
 import sharp from "sharp";
 
   const upload = multer({ storage: multer.memoryStorage() });
@@ -401,8 +402,9 @@ app.get("/movimientos", async (req, res) => {
                 r.refinterna, r.nombreprod
             FROM movimientos m
             INNER JOIN refacciones r ON r.id = m.refaccion_id
-            ${mes  ? "WHERE TO_CHAR(m.fecha, 'YYYY-MM') = $1" : ""}
-            ${anio ? "WHERE EXTRACT(YEAR FROM m.fecha) = $1" : ""}
+            WHERE upper(coalesce(m.tipo_movimiento, 'SALIDA')) = 'SALIDA'
+            ${mes  ? "AND TO_CHAR(m.fecha, 'YYYY-MM') = $1" : ""}
+            ${anio ? "AND EXTRACT(YEAR FROM m.fecha) = $1" : ""}
             ORDER BY m.fecha DESC
         `, mes ? [mes] : anio ? [anio] : []);
 
@@ -475,17 +477,17 @@ app.delete("/movimientos/:id", async (req, res) => {
 
         // ← Obtener datos del movimiento antes de borrar
         const movimiento = await pool.query(`
-            SELECT refaccion_id, cantidad FROM movimientos WHERE id = $1
+            SELECT refaccion_id, cantidad, upper(coalesce(tipo_movimiento, 'SALIDA')) AS tipo FROM movimientos WHERE id = $1
         `, [id]);
 
         if (!movimiento.rows.length) return res.status(404).json({ error: "No encontrado" });
 
-        const { refaccion_id, cantidad } = movimiento.rows[0];
+        const { refaccion_id, cantidad, tipo } = movimiento.rows[0];
 
-        // ← Devolver stock
+        // ← Devolver stock (si era una entrada, se quita lo que había sumado)
         await pool.query(`
-            UPDATE refacciones SET cantidad = cantidad + $1 WHERE id = $2
-        `, [cantidad, refaccion_id]);
+            UPDATE refacciones SET cantidad = GREATEST(0, cantidad + $1) WHERE id = $2
+        `, [tipo === "ENTRADA" ? -cantidad : cantidad, refaccion_id]);
 
         // ← Borrar movimiento
         await pool.query(`DELETE FROM movimientos WHERE id = $1`, [id]);
@@ -3930,3 +3932,4 @@ app.get("/completitud-resumen", async (req, res) => {
 // Catálogos de máquinas y componentes (src/catalogos.ts)
 registrarCatalogos(app, pool, verificarSesion);
 registrarUsuarios(app, pool, verificarSesion);
+registrarSalidas(app, pool, verificarSesion);
