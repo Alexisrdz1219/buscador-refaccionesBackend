@@ -504,6 +504,16 @@ app.put("/movimientos/:id", async (req, res) => {
         const { id } = req.params;
         const { cantidad, solicitado_por, maquina, nota } = req.body;
 
+        // Si cambia la cantidad, la existencia se corrige por la diferencia
+        const antes = await pool.query(
+            "SELECT refaccion_id, cantidad, upper(coalesce(tipo_movimiento, 'SALIDA')) AS tipo FROM movimientos WHERE id = $1", [id]);
+        if (!antes.rows.length) return res.status(404).json({ error: "No encontrado" });
+        const dif = Number(cantidad) - Number(antes.rows[0].cantidad);
+        if (Number.isFinite(dif) && dif !== 0 && antes.rows[0].refaccion_id) {
+            await pool.query("UPDATE refacciones SET cantidad = GREATEST(0, cantidad + $1) WHERE id = $2",
+                [antes.rows[0].tipo === "ENTRADA" ? dif : -dif, antes.rows[0].refaccion_id]);
+        }
+
         await pool.query(`
             UPDATE movimientos
             SET cantidad = $1, solicitado_por = $2, maquina = $3, nota = $4

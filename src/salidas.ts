@@ -252,5 +252,77 @@ export function registrarSalidas(app: Express, pool: Pool, verificarSesion: Requ
     res.json({ desde, hasta, movimientos: r.rows, motivos: MOTIVOS });
   }));
 
+  // ===================== EDITAR UN MOVIMIENTO =====================
+  // Si cambia la cantidad, la existencia se corrige por la diferencia
+  app.put("/salidas/:id", auth, editorOAdmin, manejar(async (req, res) => {
+    const id = Number(req.params.id);
+    const b = req.body || {};
+    const client: PoolClient = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const r = await client.query("SELECT id, refaccion_id, cantidad, upper(coalesce(tipo_movimiento, 'SALIDA')) AS tipo FROM movimientos WHERE id = $1 FOR UPDATE", [id]);
+      if (!r.rows.length) { await client.query("ROLLBACK"); res.status(404).json({ error: "El movimiento no existe" }); return; }
+      const mov = r.rows[0];
+      const sets: string[] = []; const vals: unknown[] = [];
+      const poner = (col: string, v: unknown) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
+
+      if (b.cantidad !== undefined) {
+        const c = Math.round(Number(b.cantidad));
+        if (!Number.isFinite(c) || c <= 0) throw Object.assign(new Error("La cantidad debe ser mayor a 0"), { status: 400 });
+        const dif = c - Number(mov.cantidad);
+        if (dif && mov.refaccion_id) {
+          const delta = mov.tipo === "ENTRADA" ? dif : -dif;
+          await client.query("UPDATE refacciones SET cantidad = GREATEST(0, cantidad + $1), updated_at = now() WHERE id = $2", [delta, mov.refaccion_id]);
+        }
+        poner("cantidad", c);
+      }
+      if (b.personal_id !== undefined) {
+        if (b.personal_id) {
+          const per = (await client.query("SELECT id, nombre FROM personal WHERE id = $1", [Number(b.personal_id)])).rows[0];
+          if (!per) throw Object.assign(new Error("Esa persona no está en la lista"), { status: 400 });
+          poner("personal_id", per.id); poner("solicitado_por", per.nombre);
+        } else if (mov.tipo === "SALIDA") {
+          throw Object.assign(new Error("Elige quién la solicitó"), { status: 400 });
+        } else { poner("personal_id", null); poner("solicitado_por", null); }
+      }
+      if (b.area !== undefined) {
+        const area = texto(b.area, 80);
+        if (area && !(await client.query("SELECT 1 FROM areas WHERE nombre = $1", [area])).rows.length) throw Object.assign(new Error("Área no válida"), { status: 400 });
+        poner("area", area);
+      }
+      if (b.maquina_id !== undefined) {
+        if (b.maquina_id) {
+          const q = (await client.query("SELECT id, nombre FROM maquinas WHERE id = $1", [Number(b.maquina_id)])).rows[0];
+          if (!q) throw Object.assign(new Error("Esa máquina no existe"), { status: 400 });
+          poner("maquina_id", q.id); poner("maquina", q.nombre);
+        } else { poner("maquina_id", null); poner("maquina", null); }
+      }
+      if (b.motivo !== undefined) {
+        const motivo = texto(b.motivo, 60);
+        if (motivo && !MOTIVOS.includes(motivo)) throw Object.assign(new Error("Motivo no válido"), { status: 400 });
+        poner("motivo", motivo);
+      }
+      if (b.nota !== undefined) poner("nota", texto(b.nota, 500));
+      if (b.proveedor !== undefined) poner("proveedor", texto(b.proveedor, 160));
+      if (!sets.length) throw Object.assign(new Error("No hay cambios"), { status: 400 });
+      vals.push(id);
+      await client.query(`UPDATE movimientos SET ${sets.join(", ")} WHERE id = $${vals.length}`, vals);
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => {});
+      const err = e as Error & { status?: number };
+      if (err.status) { res.status(err.status).json({ error: err.message }); return; }
+      throw e;
+    } finally {
+      client.release();
+    }
+    const fila = await pool.query(`
+      SELECT m.id, m.cantidad, m.nota, m.personal_id, coalesce(p.nombre, m.solicitado_por) AS solicitado_por, m.area, m.motivo,
+        m.maquina_id, coalesce(q.nombre, m.maquina) AS maquina, m.proveedor, r.cantidad AS stock
+      FROM movimientos m LEFT JOIN personal p ON p.id = m.personal_id LEFT JOIN maquinas q ON q.id = m.maquina_id
+      LEFT JOIN refacciones r ON r.id = m.refaccion_id WHERE m.id = $1`, [id]);
+    res.json(fila.rows[0]);
+  }));
+
   app.get("/salidas/motivos", auth, (_req, res) => { res.json(MOTIVOS); });
 }
