@@ -252,6 +252,16 @@ export function registrarSalidas(app: Express, pool: Pool, verificarSesion: Requ
     res.json({ desde, hasta, movimientos: r.rows, motivos: MOTIVOS });
   }));
 
+  // Marcar varios movimientos como registrados (o no) en Odoo
+  app.put("/salidas/odoo", auth, editorOAdmin, manejar(async (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter((x: number) => Number.isInteger(x) && x > 0) : [];
+    if (!ids.length) { res.status(400).json({ error: "No hay movimientos seleccionados" }); return; }
+    if (ids.length > 5000) { res.status(400).json({ error: "Máximo 5000 por vez" }); return; }
+    const valor = req.body?.valor !== false;
+    const r = await pool.query("UPDATE movimientos SET en_odoo = $1 WHERE id = ANY($2::int[])", [valor, ids]);
+    res.json({ ok: true, actualizados: r.rowCount });
+  }));
+
   // ===================== EDITAR UN MOVIMIENTO =====================
   // Si cambia la cantidad, la existencia se corrige por la diferencia
   app.put("/salidas/:id", auth, editorOAdmin, manejar(async (req, res) => {
