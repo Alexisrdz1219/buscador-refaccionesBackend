@@ -185,7 +185,7 @@ export function registrarSalidas(app: Express, pool: Pool, verificarSesion: Requ
       const ok = await pool.query("SELECT 1 FROM areas WHERE nombre = $1", [area]);
       if (!ok.rows.length) { res.status(400).json({ error: "Área no válida" }); return; }
     }
-    const maquina = maquinaId ? (await pool.query("SELECT nombre FROM maquinas WHERE id = $1", [maquinaId])).rows[0] : null;
+    const maquina = maquinaId ? (await pool.query("SELECT coalesce(nullif(trim(nombre), ''), nullif(concat_ws(' ', maquinamod, maquinaesp), ''), 'Máquina ' || id) AS nombre FROM maquinas WHERE id = $1", [maquinaId])).rows[0] : null;
     if (maquinaId && !maquina) { res.status(400).json({ error: "Esa máquina no existe" }); return; }
     const usuario = (await pool.query("SELECT nombre FROM usuarios WHERE id = $1", [req.usuario?.id])).rows[0];
     const nota = texto(b.nota, 500);
@@ -240,7 +240,7 @@ export function registrarSalidas(app: Express, pool: Pool, verificarSesion: Requ
     const r = await pool.query(`
       SELECT m.id, m.refaccion_id, upper(coalesce(m.tipo_movimiento, 'SALIDA')) AS tipo, m.cantidad, m.fecha, m.nota, m.en_odoo, m.stock_despues,
         m.personal_id, coalesce(p.nombre, m.solicitado_por) AS solicitado_por, m.entregado_por,
-        m.area, m.motivo, m.maquina_id, coalesce(q.nombre, m.maquina) AS maquina, m.proveedor,
+        m.area, m.motivo, m.maquina_id, coalesce(nullif(trim(q.nombre), ''), nullif(concat_ws(' ', q.maquinamod, q.maquinaesp), ''), m.maquina) AS maquina, m.proveedor,
         r.refinterna, r.nombreprod, r.tipoprod, r.unidad
       FROM movimientos m
       LEFT JOIN refacciones r ON r.id = m.refaccion_id
@@ -292,7 +292,7 @@ export function registrarSalidas(app: Express, pool: Pool, verificarSesion: Requ
       }
       if (b.maquina_id !== undefined) {
         if (b.maquina_id) {
-          const q = (await client.query("SELECT id, nombre FROM maquinas WHERE id = $1", [Number(b.maquina_id)])).rows[0];
+          const q = (await client.query("SELECT id, coalesce(nullif(trim(nombre), ''), nullif(concat_ws(' ', maquinamod, maquinaesp), ''), 'Máquina ' || id) AS nombre FROM maquinas WHERE id = $1", [Number(b.maquina_id)])).rows[0];
           if (!q) throw Object.assign(new Error("Esa máquina no existe"), { status: 400 });
           poner("maquina_id", q.id); poner("maquina", q.nombre);
         } else { poner("maquina_id", null); poner("maquina", null); }
@@ -318,7 +318,7 @@ export function registrarSalidas(app: Express, pool: Pool, verificarSesion: Requ
     }
     const fila = await pool.query(`
       SELECT m.id, m.cantidad, m.nota, m.personal_id, coalesce(p.nombre, m.solicitado_por) AS solicitado_por, m.area, m.motivo,
-        m.maquina_id, coalesce(q.nombre, m.maquina) AS maquina, m.proveedor, r.cantidad AS stock
+        m.maquina_id, coalesce(nullif(trim(q.nombre), ''), nullif(concat_ws(' ', q.maquinamod, q.maquinaesp), ''), m.maquina) AS maquina, m.proveedor, r.cantidad AS stock
       FROM movimientos m LEFT JOIN personal p ON p.id = m.personal_id LEFT JOIN maquinas q ON q.id = m.maquina_id
       LEFT JOIN refacciones r ON r.id = m.refaccion_id WHERE m.id = $1`, [id]);
     res.json(fila.rows[0]);
