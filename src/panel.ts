@@ -20,6 +20,14 @@ const editorOAdmin: RequestHandler = (req: Request, res: Response, next: NextFun
   if (["admin", "refacciones"].includes(String(req.usuario?.rol))) return next();
   res.status(403).json({ error: "No tienes permiso para cambiar los envíos" });
 };
+/** Fecha y hora ISO válida (de aquí a 5 años) o null */
+const fechaHora = (v: unknown) => {
+  if (!v) return null;
+  const d = new Date(String(v));
+  if (Number.isNaN(d.getTime())) return null;
+  if (d.getTime() > Date.now() + 5 * 365 * 864e5 || d.getTime() < Date.now() - 365 * 864e5) return null;
+  return d.toISOString();
+};
 const COLORES = ["amarillo", "verde", "azul", "rosa", "morado", "naranja", "gris"];
 
 async function preparar(pool: Pool) {
@@ -34,6 +42,8 @@ async function preparar(pool: Pool) {
       actualizada timestamptz NOT NULL DEFAULT now()
     )`);
   await pool.query("CREATE INDEX IF NOT EXISTS notas_usuario_idx ON notas (usuario_id)");
+  // Recordatorio: fecha y hora en que la burbuja avisa; "visto" cuando el usuario ya lo atendió
+  await pool.query("ALTER TABLE notas ADD COLUMN IF NOT EXISTS recordar timestamptz, ADD COLUMN IF NOT EXISTS visto boolean NOT NULL DEFAULT false");
   await pool.query(`CREATE TABLE IF NOT EXISTS envios_seguimiento (
       id serial PRIMARY KEY,
       refaccion_id integer NOT NULL REFERENCES refacciones(id) ON DELETE CASCADE,
@@ -94,7 +104,7 @@ export function registrarPanel(app: Express, pool: Pool, verificarSesion: Reques
   // ===================== NOTAS (cada usuario solo ve las suyas) =====================
   app.get("/me/notas", auth, manejar(async (req, res) => {
     const r = await pool.query(
-      "SELECT id, texto, color, fijada, hecha, creada, actualizada FROM notas WHERE usuario_id = $1 ORDER BY fijada DESC, hecha, actualizada DESC LIMIT 500",
+      "SELECT id, texto, color, fijada, hecha, recordar, visto, creada, actualizada FROM notas WHERE usuario_id = $1 ORDER BY fijada DESC, hecha, actualizada DESC LIMIT 500",
       [req.usuario?.id]);
     res.json(r.rows);
   }));
@@ -104,9 +114,10 @@ export function registrarPanel(app: Express, pool: Pool, verificarSesion: Reques
     const color = COLORES.includes(String(req.body?.color)) ? String(req.body.color) : "amarillo";
     const n = await pool.query("SELECT count(*)::int AS c FROM notas WHERE usuario_id = $1", [req.usuario?.id]);
     if (n.rows[0].c >= 500) { res.status(400).json({ error: "Tienes demasiadas notas. Borra algunas." }); return; }
+    const recordar = fechaHora(req.body?.recordar);
     const r = await pool.query(
-      "INSERT INTO notas (usuario_id, texto, color) VALUES ($1, $2, $3) RETURNING id, texto, color, fijada, hecha, creada, actualizada",
-      [req.usuario?.id, t, color]);
+      "INSERT INTO notas (usuario_id, texto, color, recordar) VALUES ($1, $2, $3, $4) RETURNING id, texto, color, fijada, hecha, recordar, visto, creada, actualizada",
+      [req.usuario?.id, t, color, recordar]);
     res.status(201).json(r.rows[0]);
   }));
 
@@ -117,11 +128,16 @@ export function registrarPanel(app: Express, pool: Pool, verificarSesion: Reques
     if (b.color !== undefined && COLORES.includes(String(b.color))) { vals.push(String(b.color)); sets.push(`color = $${vals.length}`); }
     if (b.fijada !== undefined) { vals.push(b.fijada === true); sets.push(`fijada = $${vals.length}`); }
     if (b.hecha !== undefined) { vals.push(b.hecha === true); sets.push(`hecha = $${vals.length}`); }
+    if (b.recordar !== undefined) {
+      if (b.recordar !== null && !fechaHora(b.recordar)) { res.status(400).json({ error: "Fecha de recordatorio no válida" }); return; }
+      vals.push(b.recordar === null ? null : fechaHora(b.recordar)); sets.push(`recordar = $${vals.length}`, "visto = false");
+    }
+    if (b.visto !== undefined) { vals.push(b.visto === true); sets.push(`visto = $${vals.length}`); }
     if (!sets.length) { res.status(400).json({ error: "No hay cambios" }); return; }
     vals.push(Number(req.params.id), req.usuario?.id);
     const r = await pool.query(
       `UPDATE notas SET ${sets.join(", ")}, actualizada = now() WHERE id = $${vals.length - 1} AND usuario_id = $${vals.length}
-       RETURNING id, texto, color, fijada, hecha, creada, actualizada`, vals);
+       RETURNING id, texto, color, fijada, hecha, recordar, visto, creada, actualizada`, vals);
     if (!r.rows.length) { res.status(404).json({ error: "La nota no existe" }); return; }
     res.json(r.rows[0]);
   }));
