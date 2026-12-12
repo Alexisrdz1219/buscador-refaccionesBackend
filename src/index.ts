@@ -9,6 +9,7 @@ import { log } from "./logger";
 import { registrarCatalogos } from "./catalogos";
 import { registrarUsuarios, crearSoloDueno } from "./usuarios";
 import { registrarSalidas } from "./salidas";
+import { registrarPanel } from "./panel";
 import sharp from "sharp";
 
   const upload = multer({ storage: multer.memoryStorage() });
@@ -3943,3 +3944,4 @@ app.get("/completitud-resumen", async (req, res) => {
 registrarCatalogos(app, pool, verificarSesion);
 registrarUsuarios(app, pool, verificarSesion);
 registrarSalidas(app, pool, verificarSesion);
+registrarPanel(app, pool, verificarSesion);

@@ -1,0 +1,250 @@
+// Burbuja flotante: notas privadas de cada usuario y seguimiento de refacciones en envío.
+// El seguimiento usa su propia tabla (con historial de llegadas) y mantiene al día la marca
+// refacciones.en_envio y sus campos, que son los que usa el sistema anterior.
+import type { Express, Request, Response, RequestHandler, NextFunction } from "express";
+import type { Pool, PoolClient } from "pg";
+
+type Handler = (req: Request, res: Response) => Promise<void>;
+const manejar = (fn: Handler): RequestHandler => (req, res) => {
+  fn(req, res).catch((e) => {
+    console.error("[panel]", e);
+    if (!res.headersSent) res.status(500).json({ error: "Error en el servidor" });
+  });
+};
+const texto = (v: unknown, max = 200) => {
+  const s = String(v ?? "").trim();
+  return s ? s.slice(0, max) : null;
+};
+const fecha = (v: unknown) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? String(v) : null);
+const editorOAdmin: RequestHandler = (req: Request, res: Response, next: NextFunction) => {
+  if (["admin", "refacciones"].includes(String(req.usuario?.rol))) return next();
+  res.status(403).json({ error: "No tienes permiso para cambiar los envíos" });
+};
+const COLORES = ["amarillo", "verde", "azul", "rosa", "morado", "naranja", "gris"];
+
+async function preparar(pool: Pool) {
+  await pool.query(`CREATE TABLE IF NOT EXISTS notas (
+      id serial PRIMARY KEY,
+      usuario_id integer NOT NULL,
+      texto text NOT NULL DEFAULT '',
+      color text NOT NULL DEFAULT 'amarillo',
+      fijada boolean NOT NULL DEFAULT false,
+      hecha boolean NOT NULL DEFAULT false,
+      creada timestamptz NOT NULL DEFAULT now(),
+      actualizada timestamptz NOT NULL DEFAULT now()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS notas_usuario_idx ON notas (usuario_id)");
+  await pool.query(`CREATE TABLE IF NOT EXISTS envios_seguimiento (
+      id serial PRIMARY KEY,
+      refaccion_id integer NOT NULL REFERENCES refacciones(id) ON DELETE CASCADE,
+      cantidad integer,
+      proveedor text,
+      num_pedido text,
+      fecha_envio date DEFAULT current_date,
+      fecha_estimada date,
+      nota text,
+      estado text NOT NULL DEFAULT 'en_camino',
+      fecha_recibido timestamptz,
+      cantidad_recibida integer,
+      creado_por integer,
+      recibido_por integer,
+      creado_en timestamptz NOT NULL DEFAULT now()
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS envios_seg_estado_idx ON envios_seguimiento (estado)");
+  await conciliar(pool);
+}
+
+/**
+ * Lo marcado en el sistema anterior entra al seguimiento, y lo que allá se marcó como recibido se cierra aquí.
+ */
+async function conciliar(db: Pool | PoolClient) {
+  await db.query(`
+    INSERT INTO envios_seguimiento (refaccion_id, proveedor, num_pedido, fecha_envio, nota)
+    SELECT r.id, r.proveedor_envio, r.num_pedido, coalesce(r.fecha_envio::date, current_date), r.nota_envio
+    FROM refacciones r
+    WHERE r.en_envio IS TRUE
+      AND NOT EXISTS (SELECT 1 FROM envios_seguimiento e WHERE e.refaccion_id = r.id AND e.estado = 'en_camino')`);
+  await db.query(`
+    UPDATE envios_seguimiento e SET estado = 'recibido', fecha_recibido = now(),
+      nota = concat_ws(' · ', nullif(e.nota, ''), 'Marcada como recibida en el sistema anterior')
+    FROM refacciones r
+    WHERE r.id = e.refaccion_id AND e.estado = 'en_camino' AND r.en_envio IS NOT TRUE`);
+}
+
+/** La marca del sistema anterior refleja el envío abierto más antiguo de la refacción */
+async function sincronizarMarca(db: Pool | PoolClient, refaccionId: number) {
+  const abierto = (await db.query(
+    `SELECT fecha_envio, proveedor, num_pedido, nota FROM envios_seguimiento
+     WHERE refaccion_id = $1 AND estado = 'en_camino' ORDER BY fecha_envio NULLS LAST, id LIMIT 1`, [refaccionId])).rows[0];
+  if (abierto) {
+    await db.query(
+      `UPDATE refacciones SET en_envio = true, fecha_envio = $2, proveedor_envio = $3, num_pedido = $4, nota_envio = $5, updated_at = now()
+       WHERE id = $1`, [refaccionId, abierto.fecha_envio, abierto.proveedor, abierto.num_pedido, abierto.nota]);
+  } else {
+    await db.query(
+      `UPDATE refacciones SET en_envio = false, fecha_envio = NULL, proveedor_envio = NULL, num_pedido = NULL, nota_envio = NULL, updated_at = now()
+       WHERE id = $1`, [refaccionId]);
+  }
+}
+
+export function registrarPanel(app: Express, pool: Pool, verificarSesion: RequestHandler) {
+  preparar(pool).catch((e) => console.error("[panel] no se pudo preparar:", e.message));
+  const auth = verificarSesion;
+
+  // ===================== NOTAS (cada usuario solo ve las suyas) =====================
+  app.get("/me/notas", auth, manejar(async (req, res) => {
+    const r = await pool.query(
+      "SELECT id, texto, color, fijada, hecha, creada, actualizada FROM notas WHERE usuario_id = $1 ORDER BY fijada DESC, hecha, actualizada DESC LIMIT 500",
+      [req.usuario?.id]);
+    res.json(r.rows);
+  }));
+
+  app.post("/me/notas", auth, manejar(async (req, res) => {
+    const t = texto(req.body?.texto, 5000) || "";
+    const color = COLORES.includes(String(req.body?.color)) ? String(req.body.color) : "amarillo";
+    const n = await pool.query("SELECT count(*)::int AS c FROM notas WHERE usuario_id = $1", [req.usuario?.id]);
+    if (n.rows[0].c >= 500) { res.status(400).json({ error: "Tienes demasiadas notas. Borra algunas." }); return; }
+    const r = await pool.query(
+      "INSERT INTO notas (usuario_id, texto, color) VALUES ($1, $2, $3) RETURNING id, texto, color, fijada, hecha, creada, actualizada",
+      [req.usuario?.id, t, color]);
+    res.status(201).json(r.rows[0]);
+  }));
+
+  app.put("/me/notas/:id", auth, manejar(async (req, res) => {
+    const b = req.body || {};
+    const sets: string[] = []; const vals: unknown[] = [];
+    if (b.texto !== undefined) { vals.push(String(b.texto ?? "").slice(0, 5000)); sets.push(`texto = $${vals.length}`); }
+    if (b.color !== undefined && COLORES.includes(String(b.color))) { vals.push(String(b.color)); sets.push(`color = $${vals.length}`); }
+    if (b.fijada !== undefined) { vals.push(b.fijada === true); sets.push(`fijada = $${vals.length}`); }
+    if (b.hecha !== undefined) { vals.push(b.hecha === true); sets.push(`hecha = $${vals.length}`); }
+    if (!sets.length) { res.status(400).json({ error: "No hay cambios" }); return; }
+    vals.push(Number(req.params.id), req.usuario?.id);
+    const r = await pool.query(
+      `UPDATE notas SET ${sets.join(", ")}, actualizada = now() WHERE id = $${vals.length - 1} AND usuario_id = $${vals.length}
+       RETURNING id, texto, color, fijada, hecha, creada, actualizada`, vals);
+    if (!r.rows.length) { res.status(404).json({ error: "La nota no existe" }); return; }
+    res.json(r.rows[0]);
+  }));
+
+  app.delete("/me/notas/:id", auth, manejar(async (req, res) => {
+    const r = await pool.query("DELETE FROM notas WHERE id = $1 AND usuario_id = $2", [Number(req.params.id), req.usuario?.id]);
+    if (!r.rowCount) { res.status(404).json({ error: "La nota no existe" }); return; }
+    res.json({ ok: true });
+  }));
+
+  // ===================== SEGUIMIENTO DE ENVÍOS (compartido) =====================
+  const SELECT_ENVIO = `
+    SELECT e.id, e.refaccion_id, e.cantidad, e.proveedor, e.num_pedido, e.fecha_envio, e.fecha_estimada, e.nota, e.estado,
+      e.fecha_recibido, e.cantidad_recibida, e.creado_en,
+      (e.fecha_estimada - current_date) AS dias_para_llegar,
+      (current_date - e.fecha_envio) AS dias_en_camino,
+      r.refinterna, r.nombreprod, r.unidad, r.ubicacion,
+      uc.nombre AS creado_por, ur.nombre AS recibido_por
+    FROM envios_seguimiento e
+    JOIN refacciones r ON r.id = e.refaccion_id
+    LEFT JOIN usuarios uc ON uc.id = e.creado_por
+    LEFT JOIN usuarios ur ON ur.id = e.recibido_por`;
+
+  app.get("/seguimiento", auth, manejar(async (req, res) => {
+    await conciliar(pool);
+    const recibidos = req.query.estado === "recibidos";
+    const r = recibidos
+      ? await pool.query(`${SELECT_ENVIO} WHERE e.estado <> 'en_camino' AND e.fecha_recibido > now() - interval '60 days' ORDER BY e.fecha_recibido DESC LIMIT 300`)
+      : await pool.query(`${SELECT_ENVIO} WHERE e.estado = 'en_camino' ORDER BY e.fecha_estimada NULLS LAST, e.fecha_envio, e.id`);
+    res.json(r.rows);
+  }));
+
+  app.post("/seguimiento", auth, editorOAdmin, manejar(async (req, res) => {
+    const b = req.body || {};
+    const items = Array.isArray(b.items) ? b.items : [{ id: b.refaccion_id, cantidad: b.cantidad }];
+    const lista = items.map((x: { id: unknown; cantidad: unknown }) => ({ id: Number(x.id), cantidad: x.cantidad ? Math.round(Number(x.cantidad)) : null }))
+      .filter((x: { id: number }) => Number.isInteger(x.id) && x.id > 0);
+    if (!lista.length) { res.status(400).json({ error: "Agrega al menos una refacción" }); return; }
+    if (lista.length > 200) { res.status(400).json({ error: "Máximo 200 refacciones por vez" }); return; }
+    const client = await pool.connect();
+    const ids: number[] = [];
+    try {
+      await client.query("BEGIN");
+      for (const it of lista) {
+        const ok = await client.query("SELECT 1 FROM refacciones WHERE id = $1", [it.id]);
+        if (!ok.rows.length) continue;
+        const r = await client.query(
+          `INSERT INTO envios_seguimiento (refaccion_id, cantidad, proveedor, num_pedido, fecha_envio, fecha_estimada, nota, creado_por)
+           VALUES ($1, $2, $3, $4, coalesce($5::date, current_date), $6, $7, $8) RETURNING id`,
+          [it.id, it.cantidad && it.cantidad > 0 ? it.cantidad : null, texto(b.proveedor, 160), texto(b.num_pedido, 80),
+            fecha(b.fecha_envio), fecha(b.fecha_estimada), texto(b.nota, 500), req.usuario?.id ?? null]);
+        ids.push(r.rows[0].id);
+        await sincronizarMarca(client, it.id);
+      }
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally { client.release(); }
+    const r = await pool.query(`${SELECT_ENVIO} WHERE e.id = ANY($1::int[])`, [ids]);
+    res.status(201).json(r.rows);
+  }));
+
+  app.put("/seguimiento/:id", auth, editorOAdmin, manejar(async (req, res) => {
+    const id = Number(req.params.id);
+    const b = req.body || {};
+    const sets: string[] = []; const vals: unknown[] = [];
+    const poner = (col: string, v: unknown) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
+    if (b.cantidad !== undefined) poner("cantidad", b.cantidad ? Math.max(1, Math.round(Number(b.cantidad))) || null : null);
+    if (b.proveedor !== undefined) poner("proveedor", texto(b.proveedor, 160));
+    if (b.num_pedido !== undefined) poner("num_pedido", texto(b.num_pedido, 80));
+    if (b.fecha_envio !== undefined) poner("fecha_envio", fecha(b.fecha_envio));
+    if (b.fecha_estimada !== undefined) poner("fecha_estimada", fecha(b.fecha_estimada));
+    if (b.nota !== undefined) poner("nota", texto(b.nota, 500));
+    if (!sets.length) { res.status(400).json({ error: "No hay cambios" }); return; }
+    vals.push(id);
+    const r = await pool.query(`UPDATE envios_seguimiento SET ${sets.join(", ")} WHERE id = $${vals.length} RETURNING refaccion_id`, vals);
+    if (!r.rows.length) { res.status(404).json({ error: "El envío no existe" }); return; }
+    await sincronizarMarca(pool, r.rows[0].refaccion_id);
+    res.json((await pool.query(`${SELECT_ENVIO} WHERE e.id = $1`, [id])).rows[0]);
+  }));
+
+  // Llegó: se cierra el envío y, si se pide, se registra la entrada (suma existencia y queda en Salidas)
+  app.post("/seguimiento/:id/llego", auth, editorOAdmin, manejar(async (req, res) => {
+    const id = Number(req.params.id);
+    const client = await pool.connect();
+    let entrada = false;
+    try {
+      await client.query("BEGIN");
+      const e = (await client.query("SELECT * FROM envios_seguimiento WHERE id = $1 FOR UPDATE", [id])).rows[0];
+      if (!e) { await client.query("ROLLBACK"); res.status(404).json({ error: "El envío no existe" }); return; }
+      if (e.estado !== "en_camino") { await client.query("ROLLBACK"); res.status(400).json({ error: "Este envío ya estaba cerrado" }); return; }
+      const recibida = req.body?.cantidad ? Math.max(1, Math.round(Number(req.body.cantidad))) || null : e.cantidad;
+      await client.query(
+        "UPDATE envios_seguimiento SET estado = 'recibido', fecha_recibido = now(), cantidad_recibida = $2, recibido_por = $3 WHERE id = $1",
+        [id, recibida, req.usuario?.id ?? null]);
+      if (req.body?.registrar_entrada && recibida) {
+        const r = (await client.query("SELECT cantidad FROM refacciones WHERE id = $1 FOR UPDATE", [e.refaccion_id])).rows[0];
+        const despues = (Number(r?.cantidad) || 0) + recibida;
+        await client.query("UPDATE refacciones SET cantidad = $1, updated_at = now() WHERE id = $2", [despues, e.refaccion_id]);
+        const usuario = (await client.query("SELECT nombre FROM usuarios WHERE id = $1", [req.usuario?.id])).rows[0];
+        await client.query(
+          `INSERT INTO movimientos (refaccion_id, tipo_movimiento, cantidad, entregado_por, nota, stock_despues, usuario_id, proveedor, area, motivo)
+           VALUES ($1, 'ENTRADA', $2, $3, $4, $5, $6, $7, 'Almacén', 'Reposición')`,
+          [e.refaccion_id, recibida, usuario?.nombre || null, `Llegó envío${e.num_pedido ? ` · pedido ${e.num_pedido}` : ""}`, despues, req.usuario?.id ?? null, e.proveedor]);
+        entrada = true;
+      }
+      await sincronizarMarca(client, e.refaccion_id);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally { client.release(); }
+    res.json({ ok: true, entrada });
+  }));
+
+  // Cancelar un envío (no llegó / se capturó por error)
+  app.delete("/seguimiento/:id", auth, editorOAdmin, manejar(async (req, res) => {
+    const r = await pool.query(
+      "UPDATE envios_seguimiento SET estado = 'cancelado', fecha_recibido = now(), recibido_por = $2 WHERE id = $1 AND estado = 'en_camino' RETURNING refaccion_id",
+      [Number(req.params.id), req.usuario?.id ?? null]);
+    if (!r.rows.length) { res.status(404).json({ error: "El envío no existe o ya estaba cerrado" }); return; }
+    await sincronizarMarca(pool, r.rows[0].refaccion_id);
+    res.json({ ok: true });
+  }));
+}

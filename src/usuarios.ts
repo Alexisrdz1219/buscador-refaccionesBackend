@@ -64,6 +64,7 @@ const PREFERENCIAS: Record<string, (v: unknown) => boolean> = {
   tamano: (v) => ["chico", "normal", "grande", "muy-grande"].includes(String(v)),
   animaciones: (v) => typeof v === "boolean",
   vista: (v) => ["tarjetas", "tabla"].includes(String(v)),
+  burbuja: (v) => ["der", "izq", "oculta"].includes(String(v)),
 };
 function limpiarPreferencias(body: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {};
