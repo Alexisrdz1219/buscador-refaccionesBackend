@@ -44,6 +44,14 @@ async function preparar(pool: Pool) {
   await pool.query("CREATE INDEX IF NOT EXISTS notas_usuario_idx ON notas (usuario_id)");
   // Recordatorio: fecha y hora en que la burbuja avisa; "visto" cuando el usuario ya lo atendió
   await pool.query("ALTER TABLE notas ADD COLUMN IF NOT EXISTS recordar timestamptz, ADD COLUMN IF NOT EXISTS visto boolean NOT NULL DEFAULT false");
+  await pool.query("ALTER TABLE notas ADD COLUMN IF NOT EXISTS actualizada_por integer");
+  await pool.query(`CREATE TABLE IF NOT EXISTS notas_compartidas (
+      nota_id integer NOT NULL REFERENCES notas(id) ON DELETE CASCADE,
+      usuario_id integer NOT NULL,
+      visto boolean NOT NULL DEFAULT false,
+      PRIMARY KEY (nota_id, usuario_id)
+    )`);
+  await pool.query("CREATE INDEX IF NOT EXISTS notas_comp_usuario_idx ON notas_compartidas (usuario_id)");
   await pool.query(`CREATE TABLE IF NOT EXISTS envios_seguimiento (
       id serial PRIMARY KEY,
       refaccion_id integer NOT NULL REFERENCES refacciones(id) ON DELETE CASCADE,
@@ -101,11 +109,32 @@ export function registrarPanel(app: Express, pool: Pool, verificarSesion: Reques
   preparar(pool).catch((e) => console.error("[panel] no se pudo preparar:", e.message));
   const auth = verificarSesion;
 
-  // ===================== NOTAS (cada usuario solo ve las suyas) =====================
+  // ===================== NOTAS (privadas, o compartidas con quien el autor elija) =====================
+  // El autor comparte. Los invitados pueden editar, palomear y poner recordatorio; solo el autor borra o cambia
+  // con quién se comparte. "visto" (recordatorio atendido) es de cada persona.
+  const SELECT_NOTAS = `
+    SELECT n.id, n.texto, n.color, n.fijada, n.hecha, n.recordar, n.creada, n.actualizada,
+      (n.usuario_id = $1) AS mia, ua.nombre AS autor, ue.nombre AS editada_por,
+      CASE WHEN n.usuario_id = $1 THEN n.visto ELSE coalesce(c.visto, false) END AS visto,
+      (SELECT coalesce(json_agg(json_build_object('id', cu.id, 'nombre', cu.nombre) ORDER BY cu.nombre), '[]'::json)
+         FROM notas_compartidas x JOIN usuarios cu ON cu.id = x.usuario_id WHERE x.nota_id = n.id) AS compartida_con
+    FROM notas n
+    JOIN usuarios ua ON ua.id = n.usuario_id
+    LEFT JOIN usuarios ue ON ue.id = n.actualizada_por
+    LEFT JOIN notas_compartidas c ON c.nota_id = n.id AND c.usuario_id = $1`;
+  const leerNota = async (id: number, yo: number) =>
+    (await pool.query(`${SELECT_NOTAS} WHERE n.id = $2 AND (n.usuario_id = $1 OR c.usuario_id IS NOT NULL)`, [yo, id])).rows[0];
+
   app.get("/me/notas", auth, manejar(async (req, res) => {
-    const r = await pool.query(
-      "SELECT id, texto, color, fijada, hecha, recordar, visto, creada, actualizada FROM notas WHERE usuario_id = $1 ORDER BY fijada DESC, hecha, actualizada DESC LIMIT 500",
-      [req.usuario?.id]);
+    const r = await pool.query(`${SELECT_NOTAS}
+      WHERE n.usuario_id = $1 OR c.usuario_id IS NOT NULL
+      ORDER BY n.fijada DESC, n.hecha, n.actualizada DESC LIMIT 800`, [req.usuario?.id]);
+    res.json(r.rows);
+  }));
+
+  // Usuarios para elegir con quién compartir (solo nombre y rol)
+  app.get("/me/companeros", auth, manejar(async (req, res) => {
+    const r = await pool.query("SELECT id, nombre, rol FROM usuarios WHERE coalesce(activo, true) AND id <> $1 ORDER BY lower(nombre)", [req.usuario?.id]);
     res.json(r.rows);
   }));
 
@@ -115,37 +144,75 @@ export function registrarPanel(app: Express, pool: Pool, verificarSesion: Reques
     const n = await pool.query("SELECT count(*)::int AS c FROM notas WHERE usuario_id = $1", [req.usuario?.id]);
     if (n.rows[0].c >= 500) { res.status(400).json({ error: "Tienes demasiadas notas. Borra algunas." }); return; }
     const recordar = fechaHora(req.body?.recordar);
-    const r = await pool.query(
-      "INSERT INTO notas (usuario_id, texto, color, recordar) VALUES ($1, $2, $3, $4) RETURNING id, texto, color, fijada, hecha, recordar, visto, creada, actualizada",
+    const r = await pool.query("INSERT INTO notas (usuario_id, texto, color, recordar) VALUES ($1, $2, $3, $4) RETURNING id",
       [req.usuario?.id, t, color, recordar]);
-    res.status(201).json(r.rows[0]);
+    res.status(201).json(await leerNota(r.rows[0].id, req.usuario!.id));
   }));
 
   app.put("/me/notas/:id", auth, manejar(async (req, res) => {
+    const id = Number(req.params.id); const yo = req.usuario!.id;
+    const actual = await leerNota(id, yo);
+    if (!actual) { res.status(404).json({ error: "La nota no existe" }); return; }
     const b = req.body || {};
     const sets: string[] = []; const vals: unknown[] = [];
     if (b.texto !== undefined) { vals.push(String(b.texto ?? "").slice(0, 5000)); sets.push(`texto = $${vals.length}`); }
     if (b.color !== undefined && COLORES.includes(String(b.color))) { vals.push(String(b.color)); sets.push(`color = $${vals.length}`); }
     if (b.fijada !== undefined) { vals.push(b.fijada === true); sets.push(`fijada = $${vals.length}`); }
     if (b.hecha !== undefined) { vals.push(b.hecha === true); sets.push(`hecha = $${vals.length}`); }
+    let nuevoRecordatorio = false;
     if (b.recordar !== undefined) {
       if (b.recordar !== null && !fechaHora(b.recordar)) { res.status(400).json({ error: "Fecha de recordatorio no válida" }); return; }
       vals.push(b.recordar === null ? null : fechaHora(b.recordar)); sets.push(`recordar = $${vals.length}`, "visto = false");
+      nuevoRecordatorio = true;
     }
-    if (b.visto !== undefined) { vals.push(b.visto === true); sets.push(`visto = $${vals.length}`); }
-    if (!sets.length) { res.status(400).json({ error: "No hay cambios" }); return; }
-    vals.push(Number(req.params.id), req.usuario?.id);
-    const r = await pool.query(
-      `UPDATE notas SET ${sets.join(", ")}, actualizada = now() WHERE id = $${vals.length - 1} AND usuario_id = $${vals.length}
-       RETURNING id, texto, color, fijada, hecha, recordar, visto, creada, actualizada`, vals);
-    if (!r.rows.length) { res.status(404).json({ error: "La nota no existe" }); return; }
-    res.json(r.rows[0]);
+    if (sets.length) {
+      vals.push(yo); sets.push(`actualizada_por = $${vals.length}`);
+      vals.push(id);
+      await pool.query(`UPDATE notas SET ${sets.join(", ")}, actualizada = now() WHERE id = $${vals.length}`, vals);
+      // Un recordatorio nuevo vuelve a avisarle a todos
+      if (nuevoRecordatorio) await pool.query("UPDATE notas_compartidas SET visto = false WHERE nota_id = $1", [id]);
+    }
+    // Recordatorio atendido: solo para quien lo atendió
+    if (b.visto !== undefined) {
+      if (actual.mia) await pool.query("UPDATE notas SET visto = $1 WHERE id = $2", [b.visto === true, id]);
+      else await pool.query("UPDATE notas_compartidas SET visto = $1 WHERE nota_id = $2 AND usuario_id = $3", [b.visto === true, id, yo]);
+    }
+    if (!sets.length && b.visto === undefined) { res.status(400).json({ error: "No hay cambios" }); return; }
+    res.json(await leerNota(id, yo));
   }));
 
+  // Con quién se comparte (solo el autor). Se manda la lista completa.
+  app.put("/me/notas/:id/compartir", auth, manejar(async (req, res) => {
+    const id = Number(req.params.id); const yo = req.usuario!.id;
+    const nota = (await pool.query("SELECT usuario_id FROM notas WHERE id = $1", [id])).rows[0];
+    if (!nota) { res.status(404).json({ error: "La nota no existe" }); return; }
+    if (nota.usuario_id !== yo) { res.status(403).json({ error: "Solo quien creó la nota puede cambiar con quién se comparte" }); return; }
+    const ids = Array.isArray(req.body?.usuarios)
+      ? [...new Set<number>(req.body.usuarios.map(Number).filter((x: number) => Number.isInteger(x) && x > 0 && x !== yo))] : [];
+    if (ids.length > 100) { res.status(400).json({ error: "Máximo 100 personas" }); return; }
+    const validos: number[] = ids.length
+      ? (await pool.query("SELECT id FROM usuarios WHERE id = ANY($1::int[]) AND coalesce(activo, true)", [ids])).rows.map((x) => x.id) : [];
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("DELETE FROM notas_compartidas WHERE nota_id = $1 AND NOT (usuario_id = ANY($2::int[]))", [id, validos]);
+      if (validos.length) {
+        await client.query(
+          "INSERT INTO notas_compartidas (nota_id, usuario_id, visto) SELECT $1, unnest($2::int[]), false ON CONFLICT (nota_id, usuario_id) DO NOTHING", [id, validos]);
+      }
+      await client.query("COMMIT");
+    } catch (e) { await client.query("ROLLBACK").catch(() => {}); throw e; } finally { client.release(); }
+    res.json(await leerNota(id, yo));
+  }));
+
+  // El autor la borra para todos; un invitado solo se la quita de su lista
   app.delete("/me/notas/:id", auth, manejar(async (req, res) => {
-    const r = await pool.query("DELETE FROM notas WHERE id = $1 AND usuario_id = $2", [Number(req.params.id), req.usuario?.id]);
-    if (!r.rowCount) { res.status(404).json({ error: "La nota no existe" }); return; }
-    res.json({ ok: true });
+    const id = Number(req.params.id); const yo = req.usuario?.id;
+    const r = await pool.query("DELETE FROM notas WHERE id = $1 AND usuario_id = $2", [id, yo]);
+    if (r.rowCount) { res.json({ ok: true, borrada: true }); return; }
+    const q = await pool.query("DELETE FROM notas_compartidas WHERE nota_id = $1 AND usuario_id = $2", [id, yo]);
+    if (!q.rowCount) { res.status(404).json({ error: "La nota no existe" }); return; }
+    res.json({ ok: true, quitada: true });
   }));
 
   // ===================== SEGUIMIENTO DE ENVÍOS (compartido) =====================
