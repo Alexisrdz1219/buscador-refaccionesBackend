@@ -14,10 +14,12 @@
   "description": "",
   "dependencies": {
     "@supabase/supabase-js": "^2.99.2",
+    "@types/compression": "^1.8.1",
     "@types/xlsx": "^0.0.35",
     "aws-sdk": "^2.1693.0",
     "bcrypt": "^6.0.0",
     "cloudinary": "^2.9.0",
+    "compression": "^1.8.2",
     "cors": "^2.8.6",
     "dotenv": "^17.2.3",
     "express": "^5.2.1",

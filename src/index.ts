@@ -15,16 +15,41 @@ import sharp from "sharp";
   const upload = multer({ storage: multer.memoryStorage() });
 
   import AWS from "aws-sdk";
+  import compression from "compression";
 
   const s3 = new AWS.S3({
     accessKeyId: process.env.AWS_ACCESS_KEY,
     secretAccessKey: process.env.AWS_SECRET_KEY,
-    region: process.env.AWS_REGION
+    region: process.env.AWS_REGION,
+    // Solo para pruebas locales con un S3 simulado; en Render no se define y se usa Amazon normal
+    ...(process.env.AWS_S3_ENDPOINT ? { endpoint: process.env.AWS_S3_ENDPOINT, s3ForcePathStyle: true } : {}),
   });
+
+  /**
+   * Foto de refacción en dos tamaños, con el mismo nombre base:
+   *  - "<base>-hd.jpg": hasta 1600 px, para el detalle y el zoom (es la que se guarda en la base de datos)
+   *  - "<base>-t.jpg":  hasta 600 px, para las tarjetas del buscador (la app la deduce del nombre)
+   * Respeta la orientación del celular y nunca agranda una foto chica.
+   */
+  async function subirFotoRefaccion(buffer: Buffer, base: string): Promise<string> {
+    const grande = await sharp(buffer).rotate()
+      .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 82, mozjpeg: true }).toBuffer();
+    const mini = await sharp(buffer).rotate()
+      .resize({ width: 600, height: 600, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 76, mozjpeg: true }).toBuffer();
+    const [hd] = await Promise.all([
+      s3.upload({ Bucket: process.env.AWS_BUCKET_NAME!, Key: `${base}-hd.jpg`, Body: grande, ContentType: "image/jpeg" }).promise(),
+      s3.upload({ Bucket: process.env.AWS_BUCKET_NAME!, Key: `${base}-t.jpg`, Body: mini, ContentType: "image/jpeg" }).promise(),
+    ]);
+    return hd.Location;
+  }
 
   const app = express();
 
     app.use(cors());
+    // Comprime las respuestas (el catálogo pasa de ~4.8 MB a menos de 1 MB); el navegador las descomprime solo
+    app.use(compression());
     app.use(express.json());
 
     // 🔒 Acceso:
@@ -825,20 +850,7 @@ app.post("/refacciones", upload.single("imagen"), async (req, res) => {
 
         let imagen = null;
         if (req.file) {
-            const ext = req.file.originalname.split(".").pop();
-            const fileName = `refaccion_${Date.now()}.${ext}`;
-            const compressedBuffer = await sharp(req.file.buffer)
-                .rotate()
-                .resize(800)
-                .jpeg({ quality: 70 })
-                .toBuffer();
-            const result = await s3.upload({
-                Bucket: process.env.AWS_BUCKET_NAME!,
-                Key: fileName,
-                Body: compressedBuffer,
-                ContentType: "image/jpeg"
-            }).promise();
-            imagen = result.Location;
+            imagen = await subirFotoRefaccion(req.file.buffer, `refaccion_${Date.now()}`);
         }
 
         const resultado = await pool.query(`
@@ -1234,24 +1246,8 @@ app.get("/refacciones/destacadas", async (req, res) => {
             throw new Error("Buffer de archivo inválido");
           }
 
-          const ext = req.file.originalname.split(".").pop();
-          const fileName = `refaccion_${Date.now()}.${ext}`;
-
-          //  COMPRESIÓN AQUÍ
-          const compressedBuffer = await sharp(req.file.buffer)
-          .rotate()
-          .resize(800) // ancho máximo (ajústalo: 400, 600, 800)
-          .jpeg({ quality: 70 }) // calidad (60–80 recomendado)
-          .toBuffer();
-          //  SUBIR IMAGEN YA OPTIMIZADA
-          const result = await s3.upload({
-            Bucket: process.env.AWS_BUCKET_NAME!,
-            Key: fileName,
-            Body: compressedBuffer,
-            ContentType: "image/jpeg"
-          }).promise();
-
-          campos.imagen = result.Location;
+          //  Foto en dos tamaños (grande para el zoom, chica para las tarjetas)
+          campos.imagen = await subirFotoRefaccion(req.file.buffer, `refaccion_${Date.now()}`);
           }
 
         //  si NO hay archivo pero sí URL válida
@@ -1418,22 +1414,8 @@ if (!file.buffer) {
   continue;
 }
 
-      // 4. Comprimir imagen (YA usas sharp 🔥)
-      const bufferOptimizado = await sharp(file.buffer)
-        .rotate()
-        .resize(800)
-        .jpeg({ quality: 70 })
-        .toBuffer();
-
-      // 5. Subir a S3
-      const params = {
-        Bucket: process.env.AWS_BUCKET_NAME!,
-        Key: `refacciones/refaccion_${id}.jpg`,
-        Body: bufferOptimizado,
-        ContentType: "image/jpeg"
-      };
-
-      const subida = await s3.upload(params).promise();
+      // 4 y 5. Foto en dos tamaños (mismo nombre base que antes)
+      const subida = { Location: await subirFotoRefaccion(file.buffer, `refacciones/refaccion_${id}`) };
 
       // 6. Guardar en DB (SOLO imagen)
       await pool.query(
