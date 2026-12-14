@@ -27,14 +27,27 @@ import sharp from "sharp";
     app.use(cors());
     app.use(express.json());
 
-    // 🔒 Toda ruta que guarda, edita o borra pide sesión (menos el login).
-    // Los registros del servidor también, porque traen correos e IPs.
-    const RUTAS_PUBLICAS = new Set(["/login"]);
+    // 🔒 Acceso:
+    //  - Sin sesión solo: login, ping y health.
+    //  - Consultar (GET) pide sesión. Los registros del servidor y la prueba de alertas, además, ser administrador.
+    //  - Guardar, editar o borrar pide rol administrador o refacciones, salvo lo propio de cada usuario
+    //    (cerrar sesión, sus preferencias y notas, avisar una búsqueda sin resultado, marcar una alerta como leída)
+    //    y lo de administración de usuarios, que tiene su propio candado (solo el dueño).
+    const SIN_SESION = new Set(["/login", "/ping", "/health"]);
+    const ROLES_EDITAN = ["admin", "refacciones"];
+    const SOLO_ADMIN_GET = [/^\/logs$/, /^\/logs-db$/, /^\/test-alerta\//, /^\/test$/];
+    const ESCRITURA_DE_CUALQUIERA = [/^\/logout$/, /^\/me\//, /^\/busquedas\/fallidas$/, /^\/alertas\/\d+\/leida$/, /^\/admin\//, /^\/sesiones\//, /^\/usuarios$/];
     app.use((req, res, next) => {
-      const cambiaDatos = !["GET", "HEAD", "OPTIONS"].includes(req.method);
-      const privada = req.path === "/logs" || req.path === "/logs-db" || req.path.startsWith("/sesiones");
-      if ((cambiaDatos && !RUTAS_PUBLICAS.has(req.path)) || privada) return verificarSesion(req, res, next);
-      next();
+      if (req.method === "OPTIONS" || SIN_SESION.has(req.path)) return next();
+      verificarSesion(req, res, () => {
+        const rol = String(req.usuario?.rol || "");
+        if (["GET", "HEAD"].includes(req.method)) {
+          if (SOLO_ADMIN_GET.some((r) => r.test(req.path)) && rol !== "admin") { res.status(403).json({ error: "Solo un administrador puede ver esto" }); return; }
+          return next();
+        }
+        if (ROLES_EDITAN.includes(rol) || ESCRITURA_DE_CUALQUIERA.some((r) => r.test(req.path))) return next();
+        res.status(403).json({ error: "Tu usuario solo puede consultar. Para registrar o cambiar datos se necesita rol administrador o refacciones." });
+      });
     });
 
     app.get("/ping", (req, res) => { res.status(200).json({ status: "ok" }); });
@@ -753,39 +766,47 @@ app.post("/refacciones/:id/tags", async (req, res) => {
 
  
   const { id } = req.params;
-  const { tags } = req.body;
+  // Limpieza: sin espacios de más, sin vacías ni repetidas (sin importar mayúsculas)
+  const vistos = new Set<string>();
+  const tags: string[] = (Array.isArray(req.body?.tags) ? req.body.tags : [])
+    .map((t: unknown) => String(t ?? "").trim().replace(/\s+/g, " "))
+    .filter((t: string) => t && !vistos.has(t.toLowerCase()) && vistos.add(t.toLowerCase()));
+  // Antes de tocar nada: si alguna es muy larga se avisa y no se pierde ninguna
+  const largas = tags.filter((t) => t.length > 50);
+  if (largas.length) {
+    res.status(400).json({ ok: false, error: `Cada etiqueta puede tener máximo 50 caracteres. Acorta: ${largas.map((t) => `"${t.slice(0, 30)}…"`).join(", ")}` });
+    return;
+  }
 
+  const client = await pool.connect();
   try {
+    await client.query("BEGIN");
     //  1. BORRAR RELACIONES ANTERIORES
-    await pool.query(
-      "DELETE FROM refacciones_tags WHERE refaccion_id = $1",
-      [id]
-    );
+    await client.query("DELETE FROM refacciones_tags WHERE refaccion_id = $1", [id]);
 
-    // 2. INSERTAR NUEVOS TAGS
+    // 2. INSERTAR NUEVOS TAGS (si algo falla, se deshace todo y la refacción conserva sus etiquetas)
     for (const nombre of tags) {
-      const tagRes = await pool.query(
+      const tagRes = await client.query(
         `INSERT INTO tags (nombre)
          VALUES ($1)
          ON CONFLICT (nombre) DO UPDATE SET nombre = EXCLUDED.nombre
          RETURNING id`,
         [nombre]
       );
-
-      const tagId = tagRes.rows[0].id;
-
-      await pool.query(
-        `INSERT INTO refacciones_tags (refaccion_id, tag_id)
-         VALUES ($1, $2)`,
-        [id, tagId]
+      await client.query(
+        `INSERT INTO refacciones_tags (refaccion_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [id, tagRes.rows[0].id]
       );
     }
-
+    await client.query("COMMIT");
     res.json({ ok: true });
 
   } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
     const err = error as Error;
     res.status(500).json({ ok: false, error: err.message });
+  } finally {
+    client.release();
   }
 });
 
@@ -1255,17 +1276,19 @@ app.get("/refacciones/destacadas", async (req, res) => {
           );
         }
 
-        //  actualizar compatibilidad
-        await pool.query(
-          "DELETE FROM refaccion_maquina WHERE refaccion_id=$1",
-          [id]
-        );
-
-        for (const mid of compatibilidad) {
+        //  actualizar compatibilidad: solo si la petición la trae (si no viene, se conserva la que tiene)
+        if (Object.prototype.hasOwnProperty.call(body, "compatibilidad")) {
           await pool.query(
-            "INSERT INTO refaccion_maquina (refaccion_id, maquina_id) VALUES ($1,$2)",
-            [id, mid]
+            "DELETE FROM refaccion_maquina WHERE refaccion_id=$1",
+            [id]
           );
+
+          for (const mid of compatibilidad) {
+            await pool.query(
+              "INSERT INTO refaccion_maquina (refaccion_id, maquina_id) VALUES ($1,$2)",
+              [id, mid]
+            );
+          }
         }
 await verificarStockBajo(Number(id));
         res.json({ ok: true });
