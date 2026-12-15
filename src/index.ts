@@ -10,6 +10,7 @@ import { registrarCatalogos } from "./catalogos";
 import { registrarUsuarios, crearSoloDueno } from "./usuarios";
 import { registrarSalidas } from "./salidas";
 import { registrarPanel } from "./panel";
+import { registrarDirectorio } from "./directorio";
 import sharp from "sharp";
 
   const upload = multer({ storage: multer.memoryStorage() });
@@ -2338,217 +2339,7 @@ app.post(
       
     // });
     
-    // Obtener todos los proveedores
-app.get("/proveedores", async (req, res) => {
-    try {
-        const resultado = await pool.query(`
-            SELECT * FROM proveedores ORDER BY nombre ASC
-        `);
-        res.json(resultado.rows);
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ error: "Error servidor" });
-    }
-});
-
-// Obtener un proveedor por id
-app.get("/proveedores/:id", async (req, res) => {
-    try {
-        const { id } = req.params;
-        const resultado = await pool.query(`SELECT * FROM proveedores WHERE id = $1`, [id]);
-        if (!resultado.rows.length) return res.status(404).json({ error: "No encontrado" });
-        res.json(resultado.rows[0]);
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ error: "Error servidor" });
-    }
-});
-
-// Crear proveedor
-app.post("/proveedores", upload.single("imagen"), async (req, res) => {
-    try {
-        const {
-            nombre, ubicacion, pagina_web, telefono, correo,
-            contacto1_nombre, contacto1_numero,
-            contacto2_nombre, contacto2_numero,
-            horario, descripcion
-        } = req.body;
-
-        let imagen = null;
-
-        if (req.file) {
-            const ext = req.file.originalname.split(".").pop();
-            const fileName = `proveedor_${Date.now()}.${ext}`;
-            const compressedBuffer = await sharp(req.file.buffer)
-                .resize(600)
-                .jpeg({ quality: 75 })
-                .toBuffer();
-            const result = await s3.upload({
-                Bucket: process.env.AWS_BUCKET_NAME!,
-                Key: fileName,
-                Body: compressedBuffer,
-                ContentType: "image/jpeg"
-            }).promise();
-            imagen = result.Location;
-        }
-
-        const resultado = await pool.query(`
-            INSERT INTO proveedores
-            (nombre, ubicacion, pagina_web, telefono, correo,
-             contacto1_nombre, contacto1_numero,
-             contacto2_nombre, contacto2_numero,
-             horario, imagen, descripcion)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-            RETURNING *
-        `, [nombre, ubicacion, pagina_web, telefono, correo,
-            contacto1_nombre, contacto1_numero,
-            contacto2_nombre, contacto2_numero,
-            horario, imagen, descripcion]);
-
-        res.json({ ok: true, proveedor: resultado.rows[0] });
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ error: "Error servidor" });
-    }
-});
-
-// Actualizar proveedor
-// app.put("/proveedores/:id", upload.single("imagen"), async (req, res) => {
-//     try {
-//       console.log("BODY:", req.body);      // ← agrega esto
-//         console.log("FILE:", req.file);
-//         const { id } = req.params;
-//         const {
-//             nombre, ubicacion, pagina_web, telefono, correo,
-//             contacto1_nombre, contacto1_numero,
-//             contacto2_nombre, contacto2_numero,
-//             horario, descripcion, eliminarImagen
-//         } = req.body;
-
-//         let imagen = undefined;
-
-//         if (eliminarImagen === "true") {
-//             imagen = null;
-//         } else if (req.file) {
-//             const ext = req.file.originalname.split(".").pop();
-//             const fileName = `proveedor_${Date.now()}.${ext}`;
-//             const compressedBuffer = await sharp(req.file.buffer)
-//                 .resize(600)
-//                 .jpeg({ quality: 75 })
-//                 .toBuffer();
-//             const result = await s3.upload({
-//                 Bucket: process.env.AWS_BUCKET_NAME!,
-//                 Key: fileName,
-//                 Body: compressedBuffer,
-//                 ContentType: "image/jpeg"
-//             }).promise();
-//             imagen = result.Location;
-//         }
-
-//         const setImagen = imagen !== undefined ? ", imagen = $13" : "";
-//         const valores = [
-//             nombre, ubicacion, pagina_web, telefono, correo,
-//             contacto1_nombre, contacto1_numero,
-//             contacto2_nombre, contacto2_numero,
-//             horario, descripcion, id
-//         ];
-//         if (imagen !== undefined) valores.splice(11, 0, imagen);
-
-//         await pool.query(`
-//             UPDATE proveedores SET
-//                 nombre = $1, ubicacion = $2, pagina_web = $3,
-//                 telefono = $4, correo = $5,
-//                 contacto1_nombre = $6, contacto1_numero = $7,
-//                 contacto2_nombre = $8, contacto2_numero = $9,
-//                 horario = $10, descripcion = $11,
-//                 updated_at = now()
-//                 ${setImagen}
-//             WHERE id = $${imagen !== undefined ? 13 : 12}
-//         `, valores);
-
-//         res.json({ ok: true });
-//     } catch (error) {
-//         console.error(error);
-//         res.status(500).json({ error: "Error servidor" });
-//     }
-// });
-app.put("/proveedores/:id", upload.single("imagen"), async (req, res) => {
-    try {
-        const { id } = req.params;
-        const {
-            nombre, ubicacion, pagina_web, telefono, correo,
-            contacto1_nombre, contacto1_numero,
-            contacto2_nombre, contacto2_numero,
-            horario, descripcion, eliminarImagen
-        } = req.body;
-
-        console.log("BODY:", req.body);
-        console.log("FILE:", req.file?.originalname);
-
-        // Obtener imagen actual
-        const actual = await pool.query("SELECT imagen FROM proveedores WHERE id=$1", [id]);
-        let imagen = actual.rows[0]?.imagen ?? null;
-
-        if (eliminarImagen === "true") {
-            imagen = null;
-        } else if (req.file) {
-            const ext = req.file.originalname.split(".").pop();
-            const fileName = `proveedor_${Date.now()}.${ext}`;
-            const compressedBuffer = await sharp(req.file.buffer)
-                .resize(600)
-                .jpeg({ quality: 75 })
-                .toBuffer();
-            const result = await s3.upload({
-                Bucket: process.env.AWS_BUCKET_NAME!,
-                Key: fileName,
-                Body: compressedBuffer,
-                ContentType: "image/jpeg"
-            }).promise();
-            imagen = result.Location;
-        }
-
-        await pool.query(`
-            UPDATE proveedores SET
-                nombre = $1,
-                ubicacion = $2,
-                pagina_web = $3,
-                telefono = $4,
-                correo = $5,
-                contacto1_nombre = $6,
-                contacto1_numero = $7,
-                contacto2_nombre = $8,
-                contacto2_numero = $9,
-                horario = $10,
-                descripcion = $11,
-                imagen = $12,
-                updated_at = now()
-            WHERE id = $13
-        `, [
-            nombre, ubicacion, pagina_web, telefono, correo,
-            contacto1_nombre, contacto1_numero,
-            contacto2_nombre, contacto2_numero,
-            horario, descripcion, imagen, id
-        ]);
-
-        res.json({ ok: true });
-    } catch (error) {
-        const err = error as Error;
-        console.error("ERROR PUT proveedor:", err.message);
-        res.status(500).json({ error: "Error servidor" });
-    }
-});
-
-// Eliminar proveedor
-app.delete("/proveedores/:id", async (req, res) => {
-    try {
-        const { id } = req.params;
-        await pool.query(`DELETE FROM proveedores WHERE id = $1`, [id]);
-        res.json({ ok: true });
-    } catch (error) {
-        console.error(error);
-        res.status(500).json({ error: "Error servidor" });
-    }
-});
+    // Proveedores: ahora viven en src/directorio.ts y solo los ve el dueño (/dueno/...)
 
 // Obtener todas las refacciones con stock bajo
 // app.get("/stock-bajo", async (req, res) => {
@@ -3276,11 +3067,13 @@ import { Request, Response, NextFunction } from "express";
         return res.status(403).json({ error: "Sesión inválida o expirada" });
       }
 
+      // Rol personal: la sesión se renueva sola con cada uso (dura mientras se use al menos una vez cada 30 días)
       await pool.query(
         `UPDATE sesiones_activas
-        SET ultima_actividad = NOW()
+        SET ultima_actividad = NOW(),
+            expira_en = CASE WHEN $2 = 'personal' THEN GREATEST(expira_en, NOW() + INTERVAL '30 days') ELSE expira_en END
         WHERE token = $1`,
-        [token]
+        [token, decoded.rol]
       );
 
       req.usuario = decoded;
@@ -3404,18 +3197,20 @@ import { Request, Response, NextFunction } from "express";
     const token = jwt.sign(
       { id: usuario.id, rol: usuario.rol },
       process.env.JWT_SECRET,
-      { expiresIn: process.env.JWT_EXPIRES }
+      // Personal: sesión larga (la vigencia real la controla sesiones_activas y se renueva con el uso)
+      { expiresIn: usuario.rol === "personal" ? "400d" : process.env.JWT_EXPIRES }
     );
 
     await pool.query(
       `INSERT INTO sesiones_activas 
       (usuario_id, token, ip, user_agent, expira_en)
-      VALUES ($1, $2, $3, $4, NOW() + INTERVAL '8 hours')`,
+      VALUES ($1, $2, $3, $4, NOW() + ($5 || ' hours')::interval)`,
       [
         usuario.id,
         token,
         req.ip,
-        req.headers["user-agent"]
+        req.headers["user-agent"],
+        usuario.rol === "personal" ? "720" : "8"
       ]
     );
 
@@ -3950,3 +3745,5 @@ registrarCatalogos(app, pool, verificarSesion);
 registrarUsuarios(app, pool, verificarSesion);
 registrarSalidas(app, pool, verificarSesion);
 registrarPanel(app, pool, verificarSesion);
+registrarDirectorio(app, pool, verificarSesion, upload, async (key: string, body: Buffer, contentType: string) =>
+  (await s3.upload({ Bucket: process.env.AWS_BUCKET_NAME!, Key: key, Body: body, ContentType: contentType }).promise()).Location);

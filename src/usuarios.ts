@@ -26,10 +26,10 @@ export function crearSoloDueno(pool: Pool): RequestHandler {
     if (!id) { res.status(401).json({ error: "No autenticado" }); return; }
     pool.query("SELECT superadmin FROM usuarios WHERE id = $1 AND activo = true", [id])
       .then((r) => {
-        if (!r.rows[0]?.superadmin) { res.status(403).json({ error: "Solo el dueño de la aplicación puede administrar usuarios" }); return; }
+        if (!r.rows[0]?.superadmin) { res.status(403).json({ error: "Solo el dueño de la aplicación puede entrar aquí" }); return; }
         next();
       })
-      .catch(() => res.status(403).json({ error: "Solo el dueño de la aplicación puede administrar usuarios" }));
+      .catch(() => res.status(403).json({ error: "Solo el dueño de la aplicación puede entrar aquí" }));
   };
 }
 
